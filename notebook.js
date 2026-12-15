@@ -80,6 +80,19 @@
     return json;
   }
 
+  // 自分のノートブックの一覧（名前と ID）。科目の取り込みに使う
+  async function listNotebooks() {
+    const all = []; let pageToken = "";
+    do {
+      const q = new URLSearchParams({ pageSize: "100", filter: "notebook.is_owner = true" });
+      if (pageToken) q.set("pageToken", pageToken);
+      const r = await call(`${API}/notebooks?${q}`);
+      all.push(...(r.notebooks || []));
+      pageToken = r.nextPageToken || "";
+    } while (pageToken);
+    return all;
+  }
+
   // 科目名のノートブックを探し、なければ作る。見つけた結果はこの端末に覚えておく
   async function notebookFor(subject) {
     const title = subject || "授業ノート";
@@ -151,5 +164,5 @@
   }
   const notebookNameOf = subject => JSON.parse(localStorage.getItem("notebooks") || "{}")[subject || "授業ノート"] || null;
 
-  window.Notebook = { isConfigured, isSignedIn, signIn, signOut, notebookFor, upload, sourceState, openUrl, notebookNameOf, _auth: auth };
+  window.Notebook = { isConfigured, isSignedIn, signIn, signOut, listNotebooks, notebookFor, upload, sourceState, openUrl, notebookNameOf, _auth: auth };
 })();

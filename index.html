@@ -68,6 +68,10 @@
   .photos .gone div { display: flex; align-items: center; justify-content: center; background: #eee; color: #777; font-size: .8rem; }
   .photos figcaption { font-size: .72rem; color: var(--sub); display: flex; justify-content: space-between; align-items: center; }
   .addphoto { font-size: .8rem; color: var(--main); background: var(--main-soft); border-style: dashed; }
+  .subj-row { display: flex; align-items: center; gap: 6px; padding: 6px 0; border-top: 1px solid var(--line); }
+  .subj-row:first-child { border-top: 0; }
+  .subj-row span { flex: 1; }
+  .subj-row button { padding: 2px 10px; font-size: .85rem; }
   button.mini { padding: 0 6px; font-size: .75rem; border: 0; color: var(--rec); background: none; }
 </style>
 </head>
@@ -80,8 +84,9 @@
   <section class="card recorder">
     <div class="row">
       <div>
-        <label for="subject">科目</label>
-        <input id="subject" list="subjectList" placeholder="例：作物学概論">
+        <label for="subjectSelect">科目</label>
+        <select id="subjectSelect"></select>
+        <input id="subject" placeholder="科目名を入力" hidden style="margin-top:6px">
         <datalist id="subjectList"></datalist>
       </div>
       <div>
@@ -114,6 +119,15 @@
         <div id="nbAccount"></div>
         <label style="display:flex;gap:8px;align-items:center;margin-top:6px;color:var(--ink)"><input id="autoSend" type="checkbox" style="width:auto"> ログイン中は、録音の停止・写真の追加のあと自動で送る</label>
         <p class="hint">科目の名前がノートブックの名前になります（なければ自動で作ります）。端末から消しても、ノートブックに送ったものは残ります。</p>
+        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+        <h2>科目の登録</h2>
+        <p class="hint" style="margin-top:0">ここに登録した科目を、録音の画面で選べます。科目名がそのままノートブックの名前になります（同じ名前のノートブックがあれば、そこに追加）。</p>
+        <div id="subjectManager"></div>
+        <div class="row" style="margin-top:8px">
+          <input id="newSubject" placeholder="例：作物学概論">
+          <button id="addSubject" style="flex:0 0 auto">追加</button>
+        </div>
+        <div class="btns"><button id="importNotebooks">NotebookLM のノートブック名から取り込む</button></div>
         <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
         <label for="keepDays">音声・写真をこの端末から自動で消すまでの日数（メモは残ります）</label>
         <input id="keepDays" type="number" min="1" max="365">

@@ -103,7 +103,7 @@ async function startRecording() {
   const mime = pickMime();
   // 32kbps のモノラル：90分でおよそ20MB。声の聞き取りには十分な音質
   const recorder = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 });
-  const subject = $("subject").value.trim();
+  const subject = currentSubject();
   const rec = {
     id: "r" + Date.now(), createdAt: Date.now(), subject, memo: $("memo").value.trim(),
     mime: recorder.mimeType || mime || "audio/webm", status: "recording",
@@ -195,7 +195,7 @@ function setRecUI(mode) {
   btn.textContent = mode === "idle" ? "録音開始" : mode === "saving" ? "保存中…" : "停止して保存";
   pause.disabled = !(mode === "recording" || mode === "paused");
   pause.textContent = mode === "paused" ? "再開" : "一時停止";
-  $("subject").disabled = $("memo").disabled = mode !== "idle";
+  $("subject").disabled = $("subjectSelect").disabled = $("memo").disabled = mode !== "idle";
   $("photoBtn").textContent = mode === "idle" ? "📷 写真だけ記録" : "📷 板書を撮る";
   if (mode === "idle") $("photoCount").textContent = "";
   st.textContent = {
@@ -236,12 +236,82 @@ function startMeter(stream) {
 function stopMeter() { state.audioCtx?.close(); state.audioCtx = null; $("level").style.width = "0"; }
 
 // ---------- 科目の候補 ----------
+// 設定で登録した科目の一覧（並び順はそのまま、選ぶ画面の順番になる）
+const OTHER = "__other__";
 function subjects() { try { return JSON.parse(localStorage.getItem("subjects")) || []; } catch { return []; } }
+function saveSubjects(list) { localStorage.setItem("subjects", JSON.stringify([...new Set(list.map(s => s.trim()).filter(Boolean))])); fillSubjects(); }
+// 「その他」で入力した科目や、あとから直した科目は、一覧の最後に自動で登録する
 function rememberSubject(s) {
-  const list = [s, ...subjects().filter(x => x !== s)].slice(0, 30);
-  localStorage.setItem("subjects", JSON.stringify(list)); fillSubjects();
+  if (!s || subjects().includes(s)) return;
+  // 「その他」で入力していた科目なら、登録したあとはその科目を選んだ状態にする
+  if ($("subjectSelect").value === OTHER && $("subject").value.trim() === s) {
+    localStorage.setItem("lastSubject", s); $("subjectSelect").value = ""; $("subject").value = "";
+  }
+  saveSubjects([...subjects(), s]);
 }
-function fillSubjects() { $("subjectList").innerHTML = subjects().map(s => `<option value="${esc(s)}">`).join(""); }
+// 録音画面で選ばれている科目
+function currentSubject() {
+  const v = $("subjectSelect").value;
+  return v === OTHER ? $("subject").value.trim() : v;
+}
+function fillSubjects() {
+  const list = subjects();
+  $("subjectList").innerHTML = list.map(s => `<option value="${esc(s)}">`).join("");
+  const sel = $("subjectSelect");
+  const keep = sel.value || localStorage.getItem("lastSubject") || "";
+  sel.innerHTML = `<option value="">（科目を選ぶ）</option>` + list.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("") + `<option value="${OTHER}">＋ その他（入力する）</option>`;
+  sel.value = list.includes(keep) || keep === OTHER ? keep : "";
+  $("subject").hidden = sel.value !== OTHER;
+  renderSubjectManager();
+}
+$("subjectSelect").addEventListener("change", () => {
+  const v = $("subjectSelect").value;
+  localStorage.setItem("lastSubject", v);
+  $("subject").hidden = v !== OTHER;
+  if (v === OTHER) $("subject").focus();
+});
+function renderSubjectManager() {
+  const list = subjects();
+  $("subjectManager").innerHTML = list.length
+    ? list.map((s, i) => `<div class="subj-row"><span>${esc(s)}</span>
+        <button data-sact="up" data-i="${i}" ${i ? "" : "disabled"} title="上へ">↑</button>
+        <button data-sact="del" data-i="${i}" class="danger" title="削除">✕</button></div>`).join("")
+    : `<p class="hint">まだ登録されていません。</p>`;
+}
+$("subjectManager").addEventListener("click", e => {
+  const b = e.target.closest("[data-sact]"); if (!b) return;
+  const list = subjects(), i = Number(b.dataset.i);
+  if (b.dataset.sact === "up" && i > 0) [list[i - 1], list[i]] = [list[i], list[i - 1]];
+  if (b.dataset.sact === "del") {
+    if (!confirm(`「${list[i]}」を科目の一覧から外します（記録やノートブックは消えません）。よろしいですか？`)) return;
+    list.splice(i, 1);
+  }
+  saveSubjects(list);
+});
+function addSubjectFromInput() {
+  const v = $("newSubject").value.trim(); if (!v) return;
+  if (subjects().includes(v)) { toast("もう登録されています"); return; }
+  saveSubjects([...subjects(), v]); $("newSubject").value = ""; toast(`「${v}」を登録しました`);
+}
+$("addSubject").addEventListener("click", addSubjectFromInput);
+$("newSubject").addEventListener("keydown", e => { if (e.key === "Enter") addSubjectFromInput(); });
+// NotebookLM にあるノートブックの名前を、科目として取り込む
+$("importNotebooks").addEventListener("click", async () => {
+  try {
+    if (!Notebook.isConfigured()) return alert("ノートブック連携の準備がまだです。");
+    if (!Notebook.isSignedIn()) { await Notebook.signIn(); renderAccount(); }
+    const nbs = await Notebook.listNotebooks();
+    const map = JSON.parse(localStorage.getItem("notebooks") || "{}");
+    nbs.forEach(n => { if (n.displayName && !map[n.displayName]) map[n.displayName] = n.name; });
+    localStorage.setItem("notebooks", JSON.stringify(map));
+    const names = nbs.map(n => (n.displayName || "").trim())
+      .filter(t => t && !/^無題|^Untitled|（テスト）$/.test(t) && !subjects().includes(t));
+    if (!names.length) return toast("新しく取り込めるノートブックはありません");
+    if (!confirm(`次の${names.length}件を科目として登録します。\n\n・${names.join("\n・")}\n\n（いらないものは、あとで ✕ で外せます）`)) return;
+    saveSubjects([...subjects(), ...names]);
+    toast(`${names.length}件の科目を登録しました`);
+  } catch (e) { alert("取り込めませんでした。\n" + e.message); }
+});
 
 // ---------- 自動削除 ----------
 async function autoDelete() {
@@ -333,7 +403,7 @@ $("photoInput").addEventListener("change", async e => {
   if (!files.length) return;
   let id = photoTarget || state.recId;
   if (!id) {
-    const subject = $("subject").value.trim();
+    const subject = currentSubject();
     const rec = { id: "r" + Date.now(), createdAt: Date.now(), subject, memo: $("memo").value.trim(), mime: "", status: "done", noAudio: true,
       durationSec: 0, size: 0, audio: null, audioDeletedAt: null, keep: false, note: "", noteUpdatedAt: null, photos: [], audioSent: null };
     await putRec(rec);

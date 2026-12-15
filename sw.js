@@ -1,7 +1,7 @@
 // オフラインでも開けるようにするための仕組み（Service Worker）。
 // ネットにつながっているときは最新のファイルを取りに行き、つながらないときは保存しておいたファイルを使う。
 // ※ 録音した音声はここではなく IndexedDB に保存している。
-const CACHE = "lecture-recorder-v3";
+const CACHE = "lecture-recorder-v4";
 const FILES = ["./", "index.html", "notebook-config.js", "notebook.js", "app.js", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"];
 
 self.addEventListener("install", e => {
