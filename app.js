@@ -1,0 +1,609 @@
+// 授業録音ノート
+// ・録音した音声はこのスマホの中（IndexedDB というブラウザの保存場所）にだけ保存する。外には送らない。
+// ・文字起こしと講義ノート作りは、スマホの「共有」で Gemini アプリに音声を渡して行う（Google AI Pro）。
+// ・設定した日数（はじめは30日）をすぎた音声は自動で消す。ノートの文字は残す。
+
+const DEFAULT_PROMPT = `この音声は大学の授業の録音です（科目：{科目}／日付：{日付}／メモ：{メモ}）。
+次の形で、日本語の講義ノートを作ってください。
+
+1. 要点（5〜10行の箇条書き）
+2. 重要なキーワードと、その短い説明
+3. 試験に出そうな所（先生が「大事」「テストに出る」と言った所を優先）
+4. 課題・提出物・次回までの連絡事項
+5. 全文の文字起こし（聞き取れない所は［聞き取り不可］と書く）`;
+
+const $ = id => document.getElementById(id);
+const state = { urls: [], recorder: null, stream: null, recId: null, startedAt: 0, elapsedBefore: 0, timerId: null, wakeLock: null, audioCtx: null, openId: null, openUrl: null };
+
+// ---------- 保存場所（IndexedDB） ----------
+// recordings：録音1件ごとの情報と音声  chunks：録音中に数秒ごとに保存する音声の切れはし（途中で落ちても復元できるように）
+let dbPromise;
+function db() {
+  if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open("lecture-recorder", 1);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      d.createObjectStore("recordings", { keyPath: "id" });
+      d.createObjectStore("chunks", { autoIncrement: true }).createIndex("recId", "recId");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+async function tx(store, mode, fn) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const t = d.transaction(store, mode);
+    let result;
+    Promise.resolve(fn(t.objectStore(store))).then(r => { result = r; });
+    t.oncomplete = () => resolve(result);
+    t.onerror = () => reject(t.error);
+  });
+}
+const reqP = req => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
+const getRec = id => tx("recordings", "readonly", s => reqP(s.get(id)));
+const putRec = rec => tx("recordings", "readwrite", s => { s.put(rec); });
+const allRecs = () => tx("recordings", "readonly", s => reqP(s.getAll()));
+const deleteRec = id => tx("recordings", "readwrite", s => { s.delete(id); });
+const addChunk = (recId, blob) => tx("chunks", "readwrite", s => { s.add({ recId, blob }); });
+async function takeChunks(recId) {
+  // その録音の切れはしを全部取り出して1つの音声にまとめ、切れはしは消す
+  return tx("chunks", "readwrite", async s => {
+    const idx = s.index("recId");
+    const keys = await reqP(idx.getAllKeys(recId));
+    const vals = await reqP(idx.getAll(recId));
+    keys.forEach(k => s.delete(k));
+    return vals.map(v => v.blob);
+  });
+}
+
+// ---------- 設定 ----------
+const settings = {
+  get keepDays() { return Number(localStorage.getItem("keepDays")) || 30; },
+  set keepDays(v) { localStorage.setItem("keepDays", String(v)); },
+  get prompt() { return localStorage.getItem("prompt") || DEFAULT_PROMPT; },
+  get autoSend() { return localStorage.getItem("autoSend") !== "0"; },
+  set autoSend(v) { localStorage.setItem("autoSend", v ? "1" : "0"); },
+  set prompt(v) { localStorage.setItem("prompt", v); },
+};
+
+// ---------- 小物 ----------
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.id); toast.id = setTimeout(() => t.classList.remove("show"), 2500);
+}
+const pad = n => String(n).padStart(2, "0");
+const hms = sec => `${pad(Math.floor(sec / 3600))}:${pad(Math.floor(sec / 60) % 60)}:${pad(Math.floor(sec % 60))}`;
+const ymd = t => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const mb = bytes => (bytes / 1024 / 1024).toFixed(1) + "MB";
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const DAY = 86400000;
+
+function pickMime() {
+  // Android の Chrome は webm、iPhone の Safari は mp4 になることが多い
+  const list = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"];
+  return list.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || "";
+}
+const extOf = mime => mime.includes("mp4") ? "m4a" : mime.includes("ogg") ? "ogg" : "webm";
+const fileNameOf = rec => `${ymd(rec.createdAt)}_${(rec.subject || "授業").replace(/[\\/:*?"<>|\s]/g, "_")}.${extOf(rec.mime)}`;
+
+// ---------- 録音 ----------
+async function startRecording() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    alert("このブラウザは録音に対応していません。Chrome（Android）か Safari（iPhone）で開いてください。"); return;
+  }
+  let stream;
+  try {
+    // 教室の後ろからでも声を拾いやすいよう、音量の自動調整は使う
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    alert("マイクを使う許可が必要です。ブラウザの設定でマイクを許可してください。\n" + e.message); return;
+  }
+  const mime = pickMime();
+  // 32kbps のモノラル：90分でおよそ20MB。声の聞き取りには十分な音質
+  const recorder = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 });
+  const subject = $("subject").value.trim();
+  const rec = {
+    id: "r" + Date.now(), createdAt: Date.now(), subject, memo: $("memo").value.trim(),
+    mime: recorder.mimeType || mime || "audio/webm", status: "recording",
+    durationSec: 0, size: 0, audio: null, audioDeletedAt: null, keep: false, note: "", noteUpdatedAt: null,
+    photos: [], audioSent: null,
+  };
+  await putRec(rec);
+  if (subject) rememberSubject(subject);
+
+  // 切れはしの保存は順番に行い、停止したときは全部の保存が終わってからまとめる
+  state.saving = Promise.resolve();
+  recorder.ondataavailable = e => { if (e.data && e.data.size) state.saving = state.saving.then(() => addChunk(rec.id, e.data)); };
+  recorder.onstop = () => finishRecording(rec.id);
+  recorder.start(5000); // 5秒ごとに切れはしを保存する
+
+  Object.assign(state, { recorder, stream, recId: rec.id, startedAt: Date.now(), elapsedBefore: 0 });
+  state.timerId = setInterval(tick, 500);
+  startMeter(stream);
+  await keepScreenOn();
+  navigator.storage?.persist?.(); // ブラウザが勝手に保存データを消さないようにお願いする
+  setRecUI("recording");
+}
+
+function elapsed() {
+  return state.elapsedBefore + (state.recorder?.state === "recording" ? (Date.now() - state.startedAt) / 1000 : 0);
+}
+function tick() { $("timer").textContent = hms(elapsed()); }
+
+function togglePause() {
+  const r = state.recorder; if (!r) return;
+  if (r.state === "recording") {
+    state.elapsedBefore = elapsed(); r.pause(); setRecUI("paused");
+  } else if (r.state === "paused") {
+    state.startedAt = Date.now(); r.resume(); setRecUI("recording");
+  }
+}
+
+function stopRecording() {
+  const r = state.recorder; if (!r) return;
+  state.elapsedBefore = elapsed();
+  r.stop();
+  state.stream.getTracks().forEach(t => t.stop());
+  clearInterval(state.timerId);
+  stopMeter();
+  releaseScreen();
+  setRecUI("saving");
+}
+
+async function finishRecording(recId) {
+  // 最後の切れはしの保存が終わるのを待ってからまとめる
+  await state.saving;
+  const rec = await getRec(recId);
+  const parts = await takeChunks(recId);
+  const blob = new Blob(parts, { type: rec.mime });
+  Object.assign(rec, { audio: blob, size: blob.size, status: "done", durationSec: Math.round(state.recId === recId ? state.elapsedBefore : rec.durationSec) });
+  await putRec(rec);
+  Object.assign(state, { recorder: null, stream: null, recId: null });
+  setRecUI("idle");
+  $("timer").textContent = hms(0);
+  toast(`保存しました（${hms(rec.durationSec)}・${mb(rec.size)}）`);
+  state.openId = rec.id;
+  await render();
+  // ログイン中で「自動で送る」がオンなら、そのままノートブックへ送る
+  if (settings.autoSend && Notebook.isConfigured() && Notebook.isSignedIn()) sendToNotebook(rec.id, false);
+}
+
+// アプリが途中で閉じた・落ちた録音を、保存済みの切れはしから復元する
+async function recoverUnfinished() {
+  for (const rec of await allRecs()) {
+    if (rec.status !== "recording") continue;
+    const parts = await takeChunks(rec.id);
+    if (!parts.length) {
+      // 音声が1つも残っていなくても、写真があれば「写真だけの記録」として残す
+      if ((rec.photos || []).length) { Object.assign(rec, { status: "done", noAudio: true }); await putRec(rec); }
+      else await deleteRec(rec.id);
+      continue;
+    }
+    const blob = new Blob(parts, { type: rec.mime });
+    Object.assign(rec, { audio: blob, size: blob.size, status: "done", recovered: true, durationSec: parts.length * 5 });
+    await putRec(rec);
+    toast("途中で止まった録音を復元しました");
+  }
+}
+
+function setRecUI(mode) {
+  const btn = $("recBtn"), pause = $("pauseBtn"), st = $("status");
+  btn.disabled = mode === "saving";
+  btn.classList.toggle("recording", mode === "recording" || mode === "paused");
+  btn.textContent = mode === "idle" ? "録音開始" : mode === "saving" ? "保存中…" : "停止して保存";
+  pause.disabled = !(mode === "recording" || mode === "paused");
+  pause.textContent = mode === "paused" ? "再開" : "一時停止";
+  $("subject").disabled = $("memo").disabled = mode !== "idle";
+  $("photoBtn").textContent = mode === "idle" ? "📷 写真だけ記録" : "📷 板書を撮る";
+  if (mode === "idle") $("photoCount").textContent = "";
+  st.textContent = {
+    idle: "録音してよいか、先生の許可を取ってから使いましょう。",
+    recording: "● 録音中：画面は消さずに、明るさを下げて置いておきましょう。",
+    paused: "一時停止中",
+    saving: "保存しています…",
+  }[mode];
+}
+
+// 録音中に画面が消えると録音が止まることがあるので、画面をつけたままにする
+async function keepScreenOn() {
+  try { state.wakeLock = await navigator.wakeLock?.request("screen"); } catch (e) { /* 対応していない端末は何もしない */ }
+}
+function releaseScreen() { state.wakeLock?.release?.(); state.wakeLock = null; }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.recorder) keepScreenOn();
+});
+window.addEventListener("beforeunload", e => { if (state.recorder) { e.preventDefault(); e.returnValue = ""; } });
+
+// 声を拾えているか確かめる音量メーター
+function startMeter(stream) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const an = ctx.createAnalyser(); an.fftSize = 512;
+    ctx.createMediaStreamSource(stream).connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    state.audioCtx = ctx;
+    (function loop() {
+      if (state.audioCtx !== ctx) return;
+      an.getByteTimeDomainData(buf);
+      let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+      $("level").style.width = Math.min(100, peak / 128 * 250) + "%";
+      requestAnimationFrame(loop);
+    })();
+  } catch (e) { /* メーターが出なくても録音はできる */ }
+}
+function stopMeter() { state.audioCtx?.close(); state.audioCtx = null; $("level").style.width = "0"; }
+
+// ---------- 科目の候補 ----------
+function subjects() { try { return JSON.parse(localStorage.getItem("subjects")) || []; } catch { return []; } }
+function rememberSubject(s) {
+  const list = [s, ...subjects().filter(x => x !== s)].slice(0, 30);
+  localStorage.setItem("subjects", JSON.stringify(list)); fillSubjects();
+}
+function fillSubjects() { $("subjectList").innerHTML = subjects().map(s => `<option value="${esc(s)}">`).join(""); }
+
+// ---------- 自動削除 ----------
+async function autoDelete() {
+  const limit = Date.now() - settings.keepDays * DAY;
+  let n = 0;
+  for (const rec of await allRecs()) {
+    if (rec.keep || rec.status !== "done" || rec.createdAt >= limit) continue;
+    const photos = (rec.photos || []).filter(p => p.blob);
+    if (!rec.audio && !photos.length) continue;
+    if (rec.audio) { rec.audio = null; rec.audioDeletedAt = Date.now(); }
+    photos.forEach(p => { p.blob = null; p.deletedAt = Date.now(); });
+    await putRec(rec); n++;
+  }
+  if (n) toast(`${settings.keepDays}日をすぎた音声・写真を${n}件分消しました（メモは残っています）`);
+}
+
+// ---------- Gemini へ渡す ----------
+function promptFor(rec) {
+  return settings.prompt.replaceAll("{科目}", rec.subject || "未入力").replaceAll("{日付}", ymd(rec.createdAt)).replaceAll("{メモ}", rec.memo || "なし");
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch {
+    const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand("copy"); ta.remove(); return ok;
+  }
+}
+async function shareToGemini(rec) {
+  // 指示文は共有で一緒に渡らないことがあるので、先にコピーしておく（Gemini の入力欄に貼り付ける）
+  await copyText(promptFor(rec));
+  const file = new File([rec.audio], fileNameOf(rec), { type: rec.mime.split(";")[0] });
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: fileNameOf(rec) });
+      toast("指示文をコピー済み：Gemini の入力欄に貼り付けて送ってください");
+    } catch (e) {
+      if (e.name !== "AbortError") alert("共有できませんでした：" + e.message);
+    }
+  } else {
+    // 共有に対応していない場合（PCなど）：音声ファイルを保存して Gemini を開く
+    downloadBlob(rec.audio, fileNameOf(rec));
+    window.open("https://gemini.google.com/app", "_blank");
+    toast("音声を保存し、指示文をコピーしました。Gemini に音声を添付して貼り付けてください");
+  }
+}
+function downloadBlob(blob, name) {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+// ---------- 写真 ----------
+// スマホの写真は大きい（3〜5MB）ので、長い辺を2000pxまでに縮めて JPEG にする（板書の文字は十分読める）
+async function shrinkImage(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.85));
+    return blob || file;
+  } catch { return file; }
+}
+async function addPhotos(recId, files) {
+  if (!files.length) return;
+  const rec = await getRec(recId);
+  rec.photos = rec.photos || [];
+  for (const f of files) {
+    const blob = await shrinkImage(f);
+    rec.photos.push({ id: "p" + Date.now() + Math.random().toString(36).slice(2, 6), blob, mime: blob.type || "image/jpeg", size: blob.size, addedAt: Date.now(), sent: null });
+  }
+  await putRec(rec);
+  toast(`写真を${files.length}枚追加しました`);
+  if (rec.status === "done") {
+    await render();
+    if (settings.autoSend && Notebook.isConfigured() && Notebook.isSignedIn()) sendToNotebook(recId, false);
+  } else await updateRecPhotoCount();
+}
+async function updateRecPhotoCount() {
+  const rec = state.recId && await getRec(state.recId);
+  $("photoCount").textContent = rec?.photos?.length ? `この授業の写真：${rec.photos.length}枚` : "";
+}
+// 「📷 写真」ボタン：録音中ならその授業に、録音していないときは「写真だけの記録」を作って追加する
+let photoTarget = null;
+$("photoBtn").addEventListener("click", () => { photoTarget = null; $("photoInput").click(); });
+$("photoInput").addEventListener("change", async e => {
+  const files = [...e.target.files]; e.target.value = "";
+  if (!files.length) return;
+  let id = photoTarget || state.recId;
+  if (!id) {
+    const subject = $("subject").value.trim();
+    const rec = { id: "r" + Date.now(), createdAt: Date.now(), subject, memo: $("memo").value.trim(), mime: "", status: "done", noAudio: true,
+      durationSec: 0, size: 0, audio: null, audioDeletedAt: null, keep: false, note: "", noteUpdatedAt: null, photos: [], audioSent: null };
+    await putRec(rec);
+    if (subject) rememberSubject(subject);
+    id = rec.id; state.openId = id;
+  }
+  addPhotos(id, files);
+});
+
+// ---------- ノートブックへ送る ----------
+const displayBase = rec => `${ymd(rec.createdAt)} ${rec.memo || rec.subject || "授業"}`.slice(0, 200);
+const sending = new Set();
+
+// まだ送っていない録音・写真を、その科目のノートブックへ送る。interactive=true のときは必要ならログイン画面を出す
+async function sendToNotebook(recId, interactive) {
+  if (sending.has(recId)) return;
+  if (!Notebook.isConfigured()) { alert("ノートブック連携の準備がまだです。設定の説明を見てください。"); return; }
+  sending.add(recId); render();
+  let sentCount = 0;
+  try {
+    if (!Notebook.isSignedIn()) {
+      if (!interactive) return;
+      await Notebook.signIn();
+      renderAccount();
+    }
+    let rec = await getRec(recId);
+    const nbName = await Notebook.notebookFor(rec.subject);
+    rec.notebook = nbName; await putRec(rec);
+    if (rec.audio && !rec.audioSent) {
+      const src = await Notebook.upload(nbName, rec.audio, rec.mime.split(";")[0], `${displayBase(rec)} 録音.${extOf(rec.mime)}`);
+      rec = await getRec(recId); rec.audioSent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() }; await putRec(rec); sentCount++;
+    }
+    const photos = (rec.photos || []).filter(p => p.blob && !p.sent);
+    for (const p of photos) {
+      const no = rec.photos.findIndex(x => x.id === p.id) + 1;
+      const src = await Notebook.upload(nbName, p.blob, p.mime, `${displayBase(rec)} 写真${no}.jpg`);
+      rec = await getRec(recId);
+      const target = rec.photos.find(x => x.id === p.id);
+      if (target) target.sent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() };
+      await putRec(rec); sentCount++;
+    }
+    toast(sentCount ? `ノートブック「${rec.subject || "授業ノート"}」に${sentCount}件送りました` : "送るものはありません（全部送信済み）");
+  } catch (e) {
+    alert("ノートブックに送れませんでした。\n" + e.message);
+  } finally {
+    sending.delete(recId);
+    await render();
+  }
+  if (sentCount) watchProcessing(recId);
+}
+
+// 送った資料の読み込み（PROCESSING）が終わるまで、ときどき確かめる
+async function watchProcessing(recId) {
+  for (let wait = 2000, total = 0; total < 180000; total += wait, wait = Math.min(wait * 1.5, 10000)) {
+    await new Promise(r => setTimeout(r, wait));
+    const rec = await getRec(recId); if (!rec) return;
+    const items = [rec.audioSent, ...(rec.photos || []).map(p => p.sent)].filter(s => s && s.state === "PROCESSING");
+    if (!items.length) return;
+    for (const s of items) {
+      try { const r = await Notebook.sourceState(s.name); s.state = r.state || s.state; s.error = r.error; } catch { return; }
+    }
+    await putRec(rec); render();
+  }
+}
+
+function sendSummary(rec) {
+  const items = [];
+  if (rec.audio || rec.audioSent) items.push(rec.audioSent);
+  (rec.photos || []).forEach(p => { if (p.blob || p.sent) items.push(p.sent); });
+  const total = items.length, sent = items.filter(Boolean);
+  return { total, sent: sent.length, unsent: total - sent.length,
+    processing: sent.filter(s => s.state === "PROCESSING").length, failed: sent.filter(s => s.state === "FAILED").length };
+}
+
+// ---------- 一覧の表示 ----------
+async function render() {
+  const recs = (await allRecs()).filter(r => r.status === "done").sort((a, b) => b.createdAt - a.createdAt);
+  const list = $("list");
+  state.urls = state.urls || [];
+  state.urls.forEach(u => URL.revokeObjectURL(u)); state.urls = [];
+  if (!recs.length) { list.innerHTML = `<p class="empty">まだ記録はありません。</p>`; return; }
+  list.innerHTML = recs.map(rec => {
+    const left = Math.ceil((rec.createdAt + settings.keepDays * DAY - Date.now()) / DAY);
+    const photos = rec.photos || [];
+    const hasMedia = rec.audio || photos.some(p => p.blob);
+    const sum = sendSummary(rec);
+    const tags = [
+      sending.has(rec.id) ? `<span class="tag">送信中…</span>`
+        : !sum.total ? "" : sum.failed ? `<span class="tag warn">送信失敗${sum.failed}</span>`
+        : sum.unsent ? `<span class="tag">未送信${sum.unsent}</span>`
+        : sum.processing ? `<span class="tag">ノートブック処理中</span>` : `<span class="tag done">ノートブック送信済み</span>`,
+      photos.length ? `<span class="tag">写真${photos.length}枚</span>` : "",
+      !hasMedia ? (rec.audioDeletedAt || photos.some(p => p.deletedAt) ? `<span class="tag gone">音声・写真削除済み</span>` : "")
+        : rec.keep ? `<span class="tag">残す</span>` : `<span class="tag ${left <= 3 ? "warn" : ""}">あと${Math.max(left, 0)}日で削除</span>`,
+      rec.recovered ? `<span class="tag warn">復元</span>` : "",
+    ].join("");
+    return `<div class="item" data-id="${rec.id}">
+      <div class="item-head" data-act="toggle">
+        <div>
+          <div class="item-title">${esc(rec.subject || "（科目なし）")}${rec.memo ? "｜" + esc(rec.memo) : ""}</div>
+          <div class="item-meta">${ymd(rec.createdAt)}${rec.noAudio ? "・写真のみ" : "・" + hms(rec.durationSec)}${rec.audio ? "・" + mb(rec.size) : ""}</div>
+        </div>
+        <div style="text-align:right">${tags}</div>
+      </div>
+      ${state.openId === rec.id ? detailHtml(rec) : ""}
+    </div>`;
+  }).join("");
+  const rec = state.openId && recs.find(r => r.id === state.openId);
+  if (!rec) return;
+  const audioEl = list.querySelector(".detail audio");
+  if (rec.audio && audioEl) {
+    const u = URL.createObjectURL(rec.audio); state.urls.push(u);
+    audioEl.src = u; fixDuration(audioEl);
+  }
+  list.querySelectorAll(".detail img[data-photo]").forEach(img => {
+    const p = rec.photos.find(x => x.id === img.dataset.photo);
+    if (p?.blob) { const u = URL.createObjectURL(p.blob); state.urls.push(u); img.src = u; }
+  });
+}
+
+const stateLabel = s => !s ? "未送信" : s.state === "ACTIVE" ? "送信済み" : s.state === "FAILED" ? "失敗" : "処理中";
+
+function detailHtml(rec) {
+  const photos = rec.photos || [];
+  const sum = sendSummary(rec);
+  const nbName = rec.notebook || Notebook.notebookNameOf(rec.subject);
+  const audioPart = rec.audio ? `
+    <audio controls preload="metadata"></audio>
+    <div class="item-meta">録音：${stateLabel(rec.audioSent)}${rec.audioSent?.error ? "（" + esc(rec.audioSent.error) + "）" : ""}</div>`
+    : rec.noAudio ? "" : `<p class="hint">音声は${rec.audioDeletedAt ? ymd(rec.audioDeletedAt) + "に" : ""}この端末から削除済みです${rec.audioSent ? "（ノートブックには送ってあります）" : ""}。</p>`;
+  const photoPart = `<div class="photos">${photos.map((p, i) => p.blob
+      ? `<figure><img data-photo="${p.id}" alt="写真${i + 1}"><figcaption>${stateLabel(p.sent)}<button class="mini" data-act="delPhoto" data-photo="${p.id}" title="この写真を削除">✕</button></figcaption></figure>`
+      : `<figure class="gone"><div>削除済み</div><figcaption>${p.sent ? "送信済み" : ""}</figcaption></figure>`).join("")}
+    <button class="addphoto" data-act="addPhoto">📷<br>写真を追加</button></div>`;
+  const busy = sending.has(rec.id);
+  return `<div class="detail">
+    <div class="row">
+      <div><label>科目（＝送り先のノートブック）</label><input data-field="subject" value="${esc(rec.subject)}" list="subjectList"></div>
+      <div><label>メモ</label><input data-field="memo" value="${esc(rec.memo)}"></div>
+    </div>
+    ${audioPart}
+    ${photoPart}
+    <div class="btns">
+      <button class="primary" data-act="send" ${busy || !sum.unsent ? "disabled" : ""}>${busy ? "送信中…" : sum.unsent ? `📤 ノートブックに送る（${sum.unsent}件）` : "📤 送信済み"}</button>
+      ${nbName ? `<button data-act="openNb">📘 ノートブックを開く</button>` : ""}
+    </div>
+    ${sum.failed ? `<p class="hint" style="color:var(--rec)">送信に失敗したものがあります。「送り直す」で、もう一度送れます。</p><div class="btns"><button data-act="resendFailed">失敗したものを送り直す</button></div>` : ""}
+    <details class="more">
+      <summary>その他</summary>
+      <div class="btns">
+        ${rec.audio ? `<button data-act="download">音声を保存</button><button data-act="gemini">✨ Gemini アプリで開く</button>` : ""}
+        ${rec.audio || photos.some(p => p.blob) ? `<button data-act="keep">${rec.keep ? "自動削除に戻す" : "音声・写真を残す"}</button>` : ""}
+        <button class="danger" data-act="delete">この記録を削除</button>
+      </div>
+      <label style="margin-top:10px">自分のメモ（この端末だけに保存）</label>
+      <textarea data-field="note" placeholder="気づいたこと、先生の言葉、Gemini の結果など">${esc(rec.note)}</textarea>
+      <div class="btns"><button data-act="copyNote">メモをコピー</button></div>
+    </details>
+  </div>`;
+}
+
+// MediaRecorder で作った webm は長さの情報が入っておらず、シークできないことがある。その対策
+function fixDuration(audio) {
+  audio.addEventListener("loadedmetadata", function once() {
+    audio.removeEventListener("loadedmetadata", once);
+    if (audio.duration === Infinity || isNaN(audio.duration)) {
+      audio.currentTime = 1e101;
+      audio.addEventListener("timeupdate", function back() { audio.removeEventListener("timeupdate", back); audio.currentTime = 0; });
+    }
+  });
+}
+
+// 一覧の中のボタン操作
+$("list").addEventListener("click", async e => {
+  const el = e.target.closest("[data-act]"); if (!el) return;
+  const id = el.closest(".item").dataset.id;
+  const act = el.dataset.act;
+  if (act === "toggle") { state.openId = state.openId === id ? null : id; return render(); }
+  const rec = await getRec(id);
+  if (act === "send") sendToNotebook(id, true);
+  if (act === "openNb") window.open(Notebook.openUrl(rec.notebook || Notebook.notebookNameOf(rec.subject)), "_blank");
+  if (act === "addPhoto") { photoTarget = id; $("photoInput").click(); }
+  if (act === "delPhoto") {
+    if (!confirm("この写真をこの端末から削除します（ノートブックに送ったものは消えません）。よろしいですか？")) return;
+    rec.photos = rec.photos.filter(p => p.id !== el.dataset.photo); await putRec(rec); render();
+  }
+  if (act === "resendFailed") {
+    if (rec.audioSent?.state === "FAILED") rec.audioSent = null;
+    (rec.photos || []).forEach(p => { if (p.sent?.state === "FAILED") p.sent = null; });
+    await putRec(rec); sendToNotebook(id, true);
+  }
+  if (act === "gemini") shareToGemini(rec);
+  if (act === "download") downloadBlob(rec.audio, fileNameOf(rec));
+  if (act === "keep") { rec.keep = !rec.keep; await putRec(rec); render(); }
+  if (act === "copyNote") { await copyText(rec.note || ""); toast("メモをコピーしました"); }
+  if (act === "delete") {
+    if (!confirm("この記録（音声・写真・メモ）をこの端末から削除します。元に戻せません（ノートブックに送ったものは残ります）。よろしいですか？")) return;
+    await deleteRec(id); state.openId = null; render(); toast("削除しました");
+  }
+});
+// 科目・メモの書きかえは自動で保存する
+let saveTimer;
+$("list").addEventListener("input", e => {
+  const field = e.target.dataset.field; if (!field) return;
+  const id = e.target.closest(".item").dataset.id, value = e.target.value;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const rec = await getRec(id); rec[field] = value;
+    if (field === "note") rec.noteUpdatedAt = Date.now();
+    if (field === "subject") rec.notebook = null; // 科目を変えたら、次に送るときは新しい科目のノートブックへ
+    await putRec(rec);
+    if (field === "subject" && value.trim()) rememberSubject(value.trim());
+  }, 400);
+});
+$("list").addEventListener("change", e => { if (e.target.dataset.field && e.target.dataset.field !== "note") setTimeout(render, 500); });
+
+// ---------- 設定 ----------
+function renderAccount() {
+  const box = $("nbAccount");
+  if (!Notebook.isConfigured()) {
+    box.innerHTML = `<p class="hint">準備がまだです。notebook-config.js に CLIENT_ID と PROJECT_ID を入れてください（手順書：notebook-setup.md）。</p>`;
+    return;
+  }
+  box.innerHTML = Notebook.isSignedIn()
+    ? `<p class="hint">✅ Google にログイン中（1時間ごとにログインし直しが必要です）</p><div class="btns"><button id="nbOut">ログアウト</button></div>`
+    : `<p class="hint">未ログイン。送るときにログイン画面が出ます。</p><div class="btns"><button class="primary" id="nbIn">Google でログイン</button></div>`;
+  $("nbIn")?.addEventListener("click", async () => {
+    try { await Notebook.signIn(); toast("ログインしました"); } catch (e) { alert(e.message); }
+    renderAccount();
+  });
+  $("nbOut")?.addEventListener("click", () => { Notebook.signOut(); renderAccount(); });
+}
+
+function initSettings() {
+  $("keepDays").value = settings.keepDays;
+  $("prompt").value = settings.prompt;
+  $("autoSend").checked = settings.autoSend;
+  $("autoSend").addEventListener("change", () => { settings.autoSend = $("autoSend").checked; });
+  $("keepDays").addEventListener("change", () => {
+    const v = Math.min(365, Math.max(1, Number($("keepDays").value) || 30));
+    $("keepDays").value = v; settings.keepDays = v; autoDelete().then(render);
+  });
+  $("prompt").addEventListener("input", () => { settings.prompt = $("prompt").value; });
+  $("resetPrompt").addEventListener("click", () => { localStorage.removeItem("prompt"); $("prompt").value = DEFAULT_PROMPT; toast("元に戻しました"); });
+  $("exportNotes").addEventListener("click", async () => {
+    const recs = (await allRecs()).filter(r => r.note).sort((a, b) => a.createdAt - b.createdAt);
+    if (!recs.length) return toast("書き出すメモがありません");
+    const md = recs.map(r => `# ${ymd(r.createdAt)}｜${r.subject || "（科目なし）"}${r.memo ? "｜" + r.memo : ""}\n\n${r.note}\n`).join("\n---\n\n");
+    downloadBlob(new Blob([md], { type: "text/markdown" }), `授業メモ_${ymd(Date.now())}.md`);
+  });
+  navigator.storage?.estimate?.().then(({ usage, quota }) => {
+    $("storageInfo").textContent = `このアプリが使っている容量：${mb(usage)}（使える上限の目安：${mb(quota)}）`;
+  });
+  renderAccount();
+}
+
+// ---------- はじめに ----------
+$("recBtn").addEventListener("click", () => state.recorder ? stopRecording() : startRecording());
+$("pauseBtn").addEventListener("click", togglePause);
+
+(async function init() {
+  fillSubjects();
+  initSettings();
+  setRecUI("idle");
+  await recoverUnfinished();
+  await autoDelete();
+  await render();
+  // 前回の続き：処理中のまま残っている資料の状態を確かめる
+  if (Notebook.isSignedIn()) for (const r of await allRecs()) {
+    if ([r.audioSent, ...(r.photos || []).map(p => p.sent)].some(s => s?.state === "PROCESSING")) watchProcessing(r.id);
+  }
+  if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js");
+})();

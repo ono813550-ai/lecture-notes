@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>授業録音ノート</title>
+<meta name="theme-color" content="#2b5d8a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #fff; --ink: #1d2733; --sub: #5f6b78; --line: #dde2e8;
+    --main: #2b5d8a; --main-soft: #e6eef6; --rec: #c8372d; --rec-soft: #fbe9e7; --ok: #2f7d4f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; line-height: 1.6;
+    padding-bottom: env(safe-area-inset-bottom); }
+  header { background: var(--main); color: #fff; padding: 14px 16px; padding-top: calc(14px + env(safe-area-inset-top)); }
+  header h1 { margin: 0; font-size: 1.15rem; }
+  header p { margin: 2px 0 0; font-size: .8rem; opacity: .85; }
+  main { max-width: 720px; margin: 0 auto; padding: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  h2 { font-size: 1rem; margin: 0 0 10px; }
+  label { display: block; font-size: .8rem; color: var(--sub); margin-bottom: 2px; }
+  input, textarea, select { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+  textarea { min-height: 160px; resize: vertical; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  button { font: inherit; border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+  button.primary { background: var(--main); color: #fff; border-color: var(--main); }
+  button.danger { color: var(--rec); }
+  button:disabled { opacity: .5; cursor: default; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+  /* 録音ボタンまわり */
+  .recorder { text-align: center; }
+  #recBtn { width: 112px; height: 112px; border-radius: 50%; border: 6px solid var(--rec-soft); background: var(--rec); color: #fff; font-size: 1rem; font-weight: 700; margin: 12px auto 4px; display: block; }
+  #recBtn.recording { background: #fff; color: var(--rec); border-color: var(--rec); }
+  #timer { font-size: 2rem; font-variant-numeric: tabular-nums; font-weight: 700; }
+  #status { font-size: .85rem; color: var(--sub); min-height: 1.4em; }
+  .meter { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 8px auto; max-width: 260px; }
+  .meter div { height: 100%; width: 0; background: var(--ok); transition: width .1s; }
+
+  /* 一覧 */
+  .item { border-top: 1px solid var(--line); padding: 10px 0; }
+  .item:first-child { border-top: 0; }
+  .item-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer; }
+  .item-title { font-weight: 700; }
+  .item-meta { font-size: .78rem; color: var(--sub); }
+  .tag { display: inline-block; font-size: .72rem; padding: 1px 8px; border-radius: 10px; background: var(--main-soft); color: var(--main); margin-left: 4px; white-space: nowrap; }
+  .tag.done { background: #e5f3ea; color: var(--ok); }
+  .tag.gone { background: #eee; color: #777; }
+  .tag.warn { background: var(--rec-soft); color: var(--rec); }
+  .detail { margin-top: 10px; }
+  .detail audio { width: 100%; margin: 6px 0; }
+  .hint { font-size: .8rem; color: var(--sub); margin: 6px 0 0; }
+  .empty { color: var(--sub); font-size: .9rem; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #222; color: #fff; padding: 8px 16px; border-radius: 20px; font-size: .9rem; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90%; }
+  #toast.show { opacity: .92; }
+  details summary { cursor: pointer; font-weight: 700; }
+  details.more { margin-top: 10px; }
+  details.more summary { font-weight: 400; color: var(--sub); font-size: .9rem; }
+  .photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; margin: 10px 0; }
+  .photos figure { margin: 0; }
+  .photos img, .photos .gone div, .addphoto { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); display: block; }
+  .photos .gone div { display: flex; align-items: center; justify-content: center; background: #eee; color: #777; font-size: .8rem; }
+  .photos figcaption { font-size: .72rem; color: var(--sub); display: flex; justify-content: space-between; align-items: center; }
+  .addphoto { font-size: .8rem; color: var(--main); background: var(--main-soft); border-style: dashed; }
+  button.mini { padding: 0 6px; font-size: .75rem; border: 0; color: var(--rec); background: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎙 授業録音ノート</h1>
+  <p>録音・板書の写真 → 科目ごとのノートブックへ送って、ノートとテスト対策に</p>
+</header>
+<main>
+  <section class="card recorder">
+    <div class="row">
+      <div>
+        <label for="subject">科目</label>
+        <input id="subject" list="subjectList" placeholder="例：作物学概論">
+        <datalist id="subjectList"></datalist>
+      </div>
+      <div>
+        <label for="memo">メモ（回・単元など）</label>
+        <input id="memo" placeholder="例：第5回 光合成">
+      </div>
+    </div>
+    <button id="recBtn">録音開始</button>
+    <div id="timer">00:00:00</div>
+    <div class="meter"><div id="level"></div></div>
+    <div id="status">録音してよいか、先生の許可を取ってから使いましょう。</div>
+    <div class="btns" style="justify-content:center">
+      <button id="pauseBtn" disabled>一時停止</button>
+      <button id="photoBtn">📷 写真だけ記録</button>
+    </div>
+    <div id="photoCount" class="hint"></div>
+    <input id="photoInput" type="file" accept="image/*" multiple hidden>
+  </section>
+
+  <section class="card">
+    <h2>授業の記録</h2>
+    <div id="list"></div>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary>設定</summary>
+      <div style="margin-top:10px">
+        <h2>ノートブック連携（Gemini Notebook）</h2>
+        <div id="nbAccount"></div>
+        <label style="display:flex;gap:8px;align-items:center;margin-top:6px;color:var(--ink)"><input id="autoSend" type="checkbox" style="width:auto"> ログイン中は、録音の停止・写真の追加のあと自動で送る</label>
+        <p class="hint">科目の名前がノートブックの名前になります（なければ自動で作ります）。端末から消しても、ノートブックに送ったものは残ります。</p>
+        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+        <label for="keepDays">音声・写真をこの端末から自動で消すまでの日数（メモは残ります）</label>
+        <input id="keepDays" type="number" min="1" max="365">
+        <p class="hint">「残す」にした録音は消えません。</p>
+        <label for="prompt" style="margin-top:10px">「Gemini アプリで開く」で使う指示文（{科目}・{日付}・{メモ} は自動で置きかわります）</label>
+        <textarea id="prompt"></textarea>
+        <div class="btns">
+          <button id="resetPrompt">指示文を元に戻す</button>
+          <button id="exportNotes">全部のメモを書き出す（.md）</button>
+        </div>
+        <p class="hint" id="storageInfo"></p>
+      </div>
+    </details>
+  </section>
+</main>
+<div id="toast"></div>
+<script src="notebook-config.js"></script>
+<script src="notebook.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
