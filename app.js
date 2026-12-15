@@ -665,6 +665,8 @@ function initSettings() {
     $("storageInfo").textContent = `このアプリが使っている容量：${mb(usage)}（使える上限の目安：${mb(quota)}）`;
   });
   renderAccount();
+  // 改善案を送るボタン（feedback-widget.js が読み込めていれば置く）
+  if (window.FeedbackWidget) $("feedbackSlot").appendChild(FeedbackWidget.button("💬 改善案を書いて送る"));
 }
 
 // ---------- はじめに ----------

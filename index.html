@@ -120,6 +120,10 @@
         <label style="display:flex;gap:8px;align-items:center;margin-top:6px;color:var(--ink)"><input id="autoSend" type="checkbox" style="width:auto"> ログイン中は、録音の停止・写真の追加のあと自動で送る</label>
         <p class="hint">科目の名前がノートブックの名前になります（なければ自動で作ります）。端末から消しても、ノートブックに送ったものは残ります。</p>
         <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+        <h2>改善案を Claude に送る</h2>
+        <p class="hint" style="margin-top:0">「ここをこうしてほしい」をそのまま書いて送ってください。いまの設定も一緒に届き、Claude（_共通開発ラボ）が読んで直します。ネットにつながっていないときは、次に開いたときに自動で送ります。</p>
+        <div id="feedbackSlot" class="btns"></div>
+        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
         <h2>科目の登録</h2>
         <p class="hint" style="margin-top:0">ここに登録した科目を、録音の画面で選べます。科目名がそのままノートブックの名前になります（同じ名前のノートブックがあれば、そこに追加）。</p>
         <div id="subjectManager"></div>
@@ -144,6 +148,25 @@
   </section>
 </main>
 <div id="toast"></div>
+<script>
+// 「改善案を Claude に送る」の設定（部品は _共通開発ラボ の feedback-widget.js）。届いた要望は _共通開発ラボ の inbox.md に入る
+window.FEEDBACK = {
+  url: "https://script.google.com/macros/s/AKfycbxSCm6uYUS7CZpL9Lrn8mEwdjeICggIbsgJPsWmOLLzxa3aBXYXVFU_bWOOzh7b_1szWA/exec",
+  app: "jugyo",
+  appName: "授業ノート",
+  floating: false,   // ボタンは設定画面にだけ置く
+  placeholder: "例：科目を選ぶ画面で、よく使う科目を一番上に出してほしい",
+  // 一緒に送る設定の中身（ログインの通行証などの秘密は入れない）
+  getSettings: () => ({
+    科目: JSON.parse(localStorage.getItem("subjects") || "[]"),
+    自動で送る: localStorage.getItem("autoSend") !== "0",
+    削除までの日数: Number(localStorage.getItem("keepDays")) || 30,
+    ログイン中: !!(window.Notebook && Notebook.isSignedIn()),
+  }),
+  getScreen: () => document.querySelector("details")?.open ? "設定" : "ホーム",
+};
+</script>
+<script src="feedback-widget.js"></script>
 <script src="notebook-config.js"></script>
 <script src="notebook.js"></script>
 <script src="app.js"></script>
