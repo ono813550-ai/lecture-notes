@@ -420,6 +420,12 @@ const sending = new Set();
 // まだ送っていない録音・写真を、その科目のノートブックへ送る。interactive=true のときは必要ならログイン画面を出す
 async function sendToNotebook(recId, interactive) {
   if (sending.has(recId)) return;
+  // 科目ごとのノートブックに振り分けるので、科目が決まっていない記録は送らない（別の科目に混ざるのを防ぐ）
+  const target = await getRec(recId);
+  if (!target?.subject?.trim()) {
+    if (interactive) { alert("科目が決まっていません。この記録の「科目」を選んでから送ってください。"); state.openId = recId; render(); }
+    return;
+  }
   if (!Notebook.isConfigured()) { alert("ノートブック連携の準備がまだです。設定の説明を見てください。"); return; }
   sending.add(recId); render();
   let sentCount = 0;
@@ -492,6 +498,7 @@ async function render() {
     const sum = sendSummary(rec);
     const tags = [
       sending.has(rec.id) ? `<span class="tag">送信中…</span>`
+        : sum.unsent && !rec.subject?.trim() ? `<span class="tag warn">科目を選んでください</span>`
         : !sum.total ? "" : sum.failed ? `<span class="tag warn">送信失敗${sum.failed}</span>`
         : sum.unsent ? `<span class="tag">未送信${sum.unsent}</span>`
         : sum.processing ? `<span class="tag">ノートブック処理中</span>` : `<span class="tag done">ノートブック送信済み</span>`,
