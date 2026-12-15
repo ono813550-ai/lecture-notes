@@ -1,6 +1,6 @@
 # ノートブック連携の準備（1回だけ）
 
-授業録音ノートから Gemini Notebook（旧 NotebookLM）へ録音や写真を送るための準備です。費用はかかりません（2026-12 時点、API は公開プレビューで無料）。
+授業ノートから Gemini Notebook（旧 NotebookLM）へ録音や写真を送るための準備です。費用はかかりません（2026-12 時点、API は公開プレビューで無料）。
 公式ドキュメント：https://developers.google.com/notebook/docs
 
 > ⚠ **個人の Google アカウント（@gmail.com）で行ってください。** 大学のアカウント（Google Workspace）は、いまは API が使えません。
