@@ -116,6 +116,7 @@
 
   // ファイル（音声・写真）を資料として追加する
   // アップロード用の窓口はブラウザから直接送れない（CORS で止められる）ので、GAS の中継係（UPLOAD_RELAY）を通す
+  const MAX_RELAY = 35 * 1024 * 1024;
   async function upload(notebookName, blob, mime, displayName) {
     if (!cfg().UPLOAD_RELAY) {
       const q = new URLSearchParams({ uploadType: "media", "source.displayName": displayName });
@@ -123,6 +124,8 @@
       return r.source || r;
     }
     if (!isSignedIn()) throw new Error("Google にログインしてください");
+    // 中継係（GAS）が一度に運べるのは約35MBまで（送るときに3割ほど大きくなるため）
+    if (blob.size > MAX_RELAY) throw new Error(`ファイルが大きすぎて送れません（${(blob.size / 1048576).toFixed(0)}MB、送れるのは約35MBまで）。録音アプリの音質を「標準」や「低」にすると小さくなります。`);
     const data = await toBase64(blob);
     let res;
     try {
@@ -164,5 +167,5 @@
   }
   const notebookNameOf = subject => JSON.parse(localStorage.getItem("notebooks") || "{}")[subject || "授業ノート"] || null;
 
-  window.Notebook = { isConfigured, isSignedIn, signIn, signOut, listNotebooks, notebookFor, upload, sourceState, openUrl, notebookNameOf, _auth: auth };
+  window.Notebook = { MAX_RELAY, isConfigured, isSignedIn, signIn, signOut, listNotebooks, notebookFor, upload, sourceState, openUrl, notebookNameOf, _auth: auth };
 })();

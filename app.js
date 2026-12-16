@@ -582,6 +582,73 @@ $("photoInput").addEventListener("change", async e => {
   addPhotos(id, files);
 });
 
+// ---------- 録音ファイルの取り込み（スマホの録音アプリで録ったもの） ----------
+const AUDIO_TYPES = { m4a: "audio/mp4", mp4: "audio/mp4", aac: "audio/aac", mp3: "audio/mpeg", amr: "audio/amr", "3gp": "audio/3gpp", "3ga": "audio/3gpp", wav: "audio/wav", ogg: "audio/ogg", opus: "audio/ogg", webm: "audio/webm", flac: "audio/flac" };
+const extOfName = n => (n.match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase();
+// 音声ファイルの長さ（秒）を調べる。わからなければ 0
+function audioLength(file) {
+  return new Promise(res => {
+    const a = new Audio(), u = URL.createObjectURL(file);
+    const done = v => { URL.revokeObjectURL(u); res(Number.isFinite(v) ? Math.round(v) : 0); };
+    a.preload = "metadata";
+    a.onloadedmetadata = () => done(a.duration);
+    a.onerror = () => done(0);
+    setTimeout(() => done(0), 8000);
+    a.src = u;
+  });
+}
+async function importAudio(files) {
+  let last = null, big = 0;
+  for (const f of files) {
+    const ext = extOfName(f.name);
+    const mime = (f.type && f.type.startsWith("audio/") ? f.type : AUDIO_TYPES[ext]) || (f.type === "video/mp4" ? "audio/mp4" : "");
+    if (!mime) { alert(`「${f.name}」は音声ファイルではないようです。`); continue; }
+    const subject = currentSubject();
+    const rec = {
+      id: "r" + Date.now() + Math.floor(Math.random() * 1000), createdAt: f.lastModified || Date.now(), subject, memo: $("memo").value.trim(),
+      mime, status: "done", imported: f.name, durationSec: await audioLength(f), size: f.size,
+      audio: new Blob([f], { type: mime }), audioDeletedAt: null, keep: false, note: "", noteUpdatedAt: null,
+      photos: [], audioSent: null, more: [],
+    };
+    if (f.size > Notebook.MAX_RELAY) big++;
+    await putRec(rec);
+    if (subject) rememberSubject(subject);
+    last = rec;
+  }
+  if (!last) return;
+  state.openId = last.id;
+  await render();
+  toast(`${files.length}件の録音を取り込みました`);
+  if (big) alert(`${big}件のファイルが大きいため（35MBより大きい）、ノートブックに送れません。録音アプリの音質を「標準」や「低」にして録ると送れるようになります。`);
+  if (!last.subject) alert("科目が決まっていません。取り込んだ記録を開いて「科目」を選ぶと、ノートブックに送れます。");
+  else if (settings.autoSend && Notebook.isConfigured() && Notebook.isSignedIn()) for (const f of [last]) sendToNotebook(f.id, false);
+}
+$("importBtn").addEventListener("click", () => $("audioInput").click());
+$("audioInput").addEventListener("change", e => { const files = [...e.target.files]; e.target.value = ""; if (files.length) importAudio(files); });
+// 録音アプリの「共有」から届いたファイルを取り込む
+async function takeShared() {
+  if (!new URLSearchParams(location.search).has("shared") || !window.caches) return;
+  history.replaceState(null, "", location.pathname);
+  const box = await caches.open("shared-files");
+  const files = [];
+  for (const req of await box.keys()) {
+    const res = await box.match(req);
+    const blob = await res.blob();
+    files.push(new File([blob], decodeURIComponent(res.headers.get("X-File-Name") || "録音"), { type: res.headers.get("Content-Type") || "", lastModified: Number(res.headers.get("X-Last-Modified")) || Date.now() }));
+    await box.delete(req);
+  }
+  if (files.length) await importAudio(files);
+}
+
+// 取り込んだ録音は、ノートブックで読み込みが終わったら（ACTIVE）この端末のコピーを消す。元のファイルは録音アプリに残っている
+async function dropImportedCopy(rec) {
+  let changed = false;
+  if (rec.imported && rec.audio && rec.audioSent?.state === "ACTIVE" && !rec.keep) {
+    rec.audio = null; rec.audioDeletedAt = Date.now(); changed = true;
+  }
+  return changed;
+}
+
 // ---------- ノートブックへ送る ----------
 const displayBase = rec => `${ymd(rec.createdAt)} ${rec.memo || rec.subject || "授業"}`.slice(0, 200);
 const sending = new Set();
@@ -608,7 +675,7 @@ async function sendToNotebook(recId, interactive) {
     const nbName = await Notebook.notebookFor(rec.subject);
     rec.notebook = nbName; await putRec(rec);
     if (rec.audio && !rec.audioSent) {
-      const src = await Notebook.upload(nbName, rec.audio, rec.mime.split(";")[0], `${displayBase(rec)} 録音.${extOf(rec.mime)}`);
+      const src = await Notebook.upload(nbName, rec.audio, rec.mime.split(";")[0], `${displayBase(rec)} 録音.${(rec.imported && extOfName(rec.imported)) || extOf(rec.mime)}`);
       rec = await getRec(recId); rec.audioSent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() }; await putRec(rec); sentCount++;
     }
     // 続きの録音（その2、その3…）
@@ -634,7 +701,11 @@ async function sendToNotebook(recId, interactive) {
     sending.delete(recId);
     await render();
   }
-  if (sentCount) watchProcessing(recId);
+  if (sentCount) {
+    const r = await getRec(recId);
+    if (r && await dropImportedCopy(r)) { await putRec(r); render(); toast("ノートブックに入ったので、取り込んだ録音のコピーをこの端末から消しました"); }
+    watchProcessing(recId);
+  }
 }
 
 // 送った資料の読み込み（PROCESSING）が終わるまで、ときどき確かめる
@@ -649,6 +720,7 @@ async function watchProcessing(recId) {
     for (const s of items) {
       try { const r = await Notebook.sourceState(s.name); s.state = r.state || s.state; s.error = r.error; } catch { return; }
     }
+    if (await dropImportedCopy(rec)) toast("ノートブックに入ったので、取り込んだ録音のコピーをこの端末から消しました");
     await putRec(rec); render();
   }
 }
@@ -686,6 +758,7 @@ async function render() {
       !hasMedia ? (rec.audioDeletedAt || photos.some(p => p.deletedAt) ? `<span class="tag gone">音声・写真削除済み</span>` : "")
         : rec.keep ? `<span class="tag">残す</span>` : `<span class="tag ${left <= 3 ? "warn" : ""}">あと${Math.max(left, 0)}日で削除</span>`,
       rec.recovered ? `<span class="tag warn">復元</span>` : "",
+      rec.imported ? `<span class="tag">取り込み</span>` : "",
     ].join("");
     return `<div class="item" data-id="${rec.id}">
       <div class="item-head" data-act="toggle">
@@ -724,7 +797,7 @@ function detailHtml(rec) {
   const audioPart = rec.audio ? `
     <audio controls preload="metadata"></audio>
     <div class="item-meta">録音：${stateLabel(rec.audioSent)}${rec.audioSent?.error ? "（" + esc(rec.audioSent.error) + "）" : ""}</div>`
-    : rec.noAudio ? "" : `<p class="hint">音声は${rec.audioDeletedAt ? ymd(rec.audioDeletedAt) + "に" : ""}この端末から削除済みです${rec.audioSent ? "（ノートブックには送ってあります）" : ""}。</p>`;
+    : rec.noAudio ? "" : `<p class="hint">音声は${rec.audioDeletedAt ? ymd(rec.audioDeletedAt) + "に" : ""}この端末から削除済みです${rec.audioSent ? "（ノートブックには送ってあります）" : ""}${rec.imported ? "。元のファイル（" + esc(rec.imported) + "）は録音アプリに残っています" : ""}。</p>`;
   const morePart = (rec.more || []).map((m, i) => m.audio ? `
     <div class="item-meta" style="margin-top:8px">続きの録音（その${i + 2}・${hms(m.durationSec)}）：${stateLabel(m.sent)}${m.sent?.error ? "（" + esc(m.sent.error) + "）" : ""}</div>
     <audio controls preload="metadata" data-seg="${m.id}"></audio>` : "").join("");
@@ -881,6 +954,7 @@ $("pauseBtn").addEventListener("click", togglePause);
   initSettings();
   setRecUI("idle");
   await recoverUnfinished();
+  await takeShared();
   await autoDelete();
   await render();
   // 前回の続き：処理中のまま残っている資料の状態を確かめる
