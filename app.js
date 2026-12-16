@@ -218,7 +218,8 @@ function setRecUI(mode) {
   btn.textContent = mode === "idle" ? "録音開始" : mode === "saving" ? "保存中…" : "停止して保存";
   pause.disabled = !(mode === "recording" || mode === "paused");
   pause.textContent = mode === "paused" ? "再開" : "一時停止";
-  $("subject").disabled = $("subjectSelect").disabled = $("memo").disabled = mode !== "idle";
+  // 科目とメモは録音中でも変えられる（変えた内容は、いま録音中の記録にすぐ反映する）
+  $("subject").disabled = $("subjectSelect").disabled = $("memo").disabled = mode === "saving";
   $("photoBtn").textContent = mode === "idle" ? "📷 写真だけ記録" : "📷 板書を撮る";
   if (mode === "idle") $("photoCount").textContent = "";
   st.textContent = {
@@ -303,7 +304,23 @@ $("subjectSelect").addEventListener("change", () => {
   const v = $("subjectSelect").value;
   localStorage.setItem("lastSubject", v);
   $("subject").hidden = v !== OTHER;
-  if (v === OTHER) $("subject").focus();
+  if (v === OTHER) $("subject").focus(); else updateCurrentRec();
+});
+// 録音中（または一時停止中）に科目・メモを変えたら、その録音の記録を書きかえる
+async function updateCurrentRec() {
+  if (!state.recId) return;
+  const subject = currentSubject(), memo = $("memo").value.trim(); // 先に読んでおく（このあと画面が変わることがある）
+  const rec = await getRec(state.recId); if (!rec) return;
+  if (rec.subject === subject && rec.memo === memo) return;
+  if (rec.subject !== subject) { rec.subject = subject; delete rec.notebook; } // 送り先のノートブックも新しい科目のものにする
+  rec.memo = memo;
+  await putRec(rec);
+  render();
+}
+$("memo").addEventListener("change", updateCurrentRec);
+$("subject").addEventListener("change", () => {
+  const v = $("subject").value.trim();
+  updateCurrentRec().then(() => { if (state.recId && v) rememberSubject(v); });
 });
 function renderSubjectManager() {
   const list = subjects();
