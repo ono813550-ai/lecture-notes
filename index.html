@@ -133,6 +133,9 @@
         </div>
         <div class="btns"><button id="importNotebooks">NotebookLM のノートブック名から取り込む</button></div>
         <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+        <label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input id="screenOn" type="checkbox" style="width:auto"> 録音中は画面をつけたままにする</label>
+        <p class="hint" id="screenOnHint"></p>
+        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
         <label for="keepDays">音声・写真をこの端末から自動で消すまでの日数（メモは残ります）</label>
         <input id="keepDays" type="number" min="1" max="365">
         <p class="hint">「残す」にした録音は消えません。</p>

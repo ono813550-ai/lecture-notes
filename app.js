@@ -59,6 +59,7 @@ async function takeChunks(recId) {
 }
 
 // ---------- 設定 ----------
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const settings = {
   get keepDays() { return Number(localStorage.getItem("keepDays")) || 30; },
   set keepDays(v) { localStorage.setItem("keepDays", String(v)); },
@@ -66,6 +67,9 @@ const settings = {
   get autoSend() { return localStorage.getItem("autoSend") !== "0"; },
   set autoSend(v) { localStorage.setItem("autoSend", v ? "1" : "0"); },
   set prompt(v) { localStorage.setItem("prompt", v); },
+  // 録音中に画面をつけたままにするか。iPhone は画面が消えると録音が止まるので最初からオン、Android は電池のためにオフ
+  get screenOn() { const v = localStorage.getItem("screenOn"); return v === null ? IS_IOS : v === "1"; },
+  set screenOn(v) { localStorage.setItem("screenOn", v ? "1" : "0"); },
 };
 
 // ---------- 小物 ----------
@@ -117,12 +121,15 @@ async function startRecording() {
   state.saving = Promise.resolve();
   recorder.ondataavailable = e => { if (e.data && e.data.size) state.saving = state.saving.then(() => addChunk(rec.id, e.data)); };
   recorder.onstop = () => finishRecording(rec.id);
-  recorder.start(5000); // 5秒ごとに切れはしを保存する
+  // スマホの都合（電話・画面ロックなど）でマイクが止められたら、そこまでの分を保存する
+  recorder.onerror = () => interrupted("録音中にエラーが起きました");
+  stream.getAudioTracks().forEach(t => t.addEventListener("ended", () => interrupted("マイクが止められました")));
+  recorder.start(10000); // 10秒ごとに切れはしを保存する（書き込みの回数をへらして電池を節約）
 
   Object.assign(state, { recorder, stream, recId: rec.id, startedAt: Date.now(), elapsedBefore: 0 });
-  state.timerId = setInterval(tick, 500);
+  startTimer();
   startMeter(stream);
-  await keepScreenOn();
+  if (settings.screenOn) await keepScreenOn();
   navigator.storage?.persist?.(); // ブラウザが勝手に保存データを消さないようにお願いする
   setRecUI("recording");
 }
@@ -131,6 +138,22 @@ function elapsed() {
   return state.elapsedBefore + (state.recorder?.state === "recording" ? (Date.now() - state.startedAt) / 1000 : 0);
 }
 function tick() { $("timer").textContent = hms(elapsed()); }
+// 時計の表示は画面が見えているときだけ動かす（裏にいるあいだは止めて電池を節約。録音は続く）
+function startTimer() { stopTimer(); if (!document.hidden) { tick(); state.timerId = setInterval(tick, 1000); } }
+function stopTimer() { clearInterval(state.timerId); state.timerId = null; }
+// 録音が外から止められたとき：そこまでの分を保存して、戻ってきたときに知らせる
+function interrupted(reason) {
+  if (!state.recorder || state.stopping) return;
+  state.stopping = true;
+  localStorage.setItem("interruptMsg", `${reason}。そこまでの録音（${hms(elapsed())}）は保存しました。`);
+  stopRecording();
+  if (!document.hidden) showInterrupt();
+}
+function showInterrupt() {
+  const m = localStorage.getItem("interruptMsg"); if (!m) return;
+  localStorage.removeItem("interruptMsg");
+  alert(m + (IS_IOS ? "\n\niPhone では、画面を消したりほかのアプリに切りかえたりすると録音が止まります。設定の「録音中は画面をつけたままにする」をオンにしてください。" : ""));
+}
 
 function togglePause() {
   const r = state.recorder; if (!r) return;
@@ -144,9 +167,9 @@ function togglePause() {
 function stopRecording() {
   const r = state.recorder; if (!r) return;
   state.elapsedBefore = elapsed();
-  r.stop();
+  if (r.state !== "inactive") r.stop();
   state.stream.getTracks().forEach(t => t.stop());
-  clearInterval(state.timerId);
+  stopTimer();
   stopMeter();
   releaseScreen();
   setRecUI("saving");
@@ -160,7 +183,7 @@ async function finishRecording(recId) {
   const blob = new Blob(parts, { type: rec.mime });
   Object.assign(rec, { audio: blob, size: blob.size, status: "done", durationSec: Math.round(state.recId === recId ? state.elapsedBefore : rec.durationSec) });
   await putRec(rec);
-  Object.assign(state, { recorder: null, stream: null, recId: null });
+  Object.assign(state, { recorder: null, stream: null, recId: null, stopping: false });
   setRecUI("idle");
   $("timer").textContent = hms(0);
   toast(`保存しました（${hms(rec.durationSec)}・${mb(rec.size)}）`);
@@ -200,19 +223,28 @@ function setRecUI(mode) {
   if (mode === "idle") $("photoCount").textContent = "";
   st.textContent = {
     idle: "録音してよいか、先生の許可を取ってから使いましょう。",
-    recording: "● 録音中：画面は消さずに、明るさを下げて置いておきましょう。",
+    recording: settings.screenOn ? "● 録音中：画面はつけたまま、明るさを下げて置いておきましょう。" : "● 録音中：画面を消しても、ほかのアプリを使っても録音は続きます。",
     paused: "一時停止中",
     saving: "保存しています…",
   }[mode];
 }
 
-// 録音中に画面が消えると録音が止まることがあるので、画面をつけたままにする
+// 設定でオンのときだけ、録音中に画面をつけたままにする（画面は電池をいちばん使うので、Android ではオフがおすすめ）
 async function keepScreenOn() {
   try { state.wakeLock = await navigator.wakeLock?.request("screen"); } catch (e) { /* 対応していない端末は何もしない */ }
 }
 function releaseScreen() { state.wakeLock?.release?.(); state.wakeLock = null; }
+// アプリが裏に回ったら、表示のための処理（時計・音量メーター）を止める。録音そのものは続く
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && state.recorder) keepScreenOn();
+  if (document.hidden) {
+    stopTimer(); state.audioCtx?.suspend?.();
+  } else {
+    if (state.recorder) {
+      if (state.stream?.getAudioTracks().some(t => t.readyState === "ended")) interrupted("画面が消えている間にマイクが止められました");
+      else { startTimer(); state.audioCtx?.resume?.(); if (settings.screenOn) keepScreenOn(); }
+    }
+    showInterrupt();
+  }
 });
 window.addEventListener("beforeunload", e => { if (state.recorder) { e.preventDefault(); e.returnValue = ""; } });
 
@@ -224,12 +256,15 @@ function startMeter(stream) {
     ctx.createMediaStreamSource(stream).connect(an);
     const buf = new Uint8Array(an.fftSize);
     state.audioCtx = ctx;
+    // 1秒に8回だけ更新する（毎フレームより電池にやさしい）。裏にいるあいだは更新しない
     (function loop() {
       if (state.audioCtx !== ctx) return;
-      an.getByteTimeDomainData(buf);
-      let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
-      $("level").style.width = Math.min(100, peak / 128 * 250) + "%";
-      requestAnimationFrame(loop);
+      if (!document.hidden) {
+        an.getByteTimeDomainData(buf);
+        let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+        $("level").style.width = Math.min(100, peak / 128 * 250) + "%";
+      }
+      setTimeout(loop, 125);
     })();
   } catch (e) { /* メーターが出なくても録音はできる */ }
 }
@@ -465,6 +500,8 @@ async function sendToNotebook(recId, interactive) {
 async function watchProcessing(recId) {
   for (let wait = 2000, total = 0; total < 180000; total += wait, wait = Math.min(wait * 1.5, 10000)) {
     await new Promise(r => setTimeout(r, wait));
+    // アプリが裏にいるあいだは確かめない（戻ってきたら再開）
+    if (document.hidden) await new Promise(r => document.addEventListener("visibilitychange", r, { once: true }));
     const rec = await getRec(recId); if (!rec) return;
     const items = [rec.audioSent, ...(rec.photos || []).map(p => p.sent)].filter(s => s && s.state === "PROCESSING");
     if (!items.length) return;
@@ -649,6 +686,14 @@ function initSettings() {
   $("prompt").value = settings.prompt;
   $("autoSend").checked = settings.autoSend;
   $("autoSend").addEventListener("change", () => { settings.autoSend = $("autoSend").checked; });
+  $("screenOn").checked = settings.screenOn;
+  $("screenOn").addEventListener("change", () => {
+    settings.screenOn = $("screenOn").checked;
+    if (state.recorder) { settings.screenOn ? keepScreenOn() : releaseScreen(); setRecUI(state.recorder.state === "paused" ? "paused" : "recording"); }
+  });
+  $("screenOnHint").textContent = IS_IOS
+    ? "iPhone は、画面を消したりほかのアプリに切りかえたりすると録音が止まります（ブラウザのアプリの仕組みのため）。オンのままにしてください。"
+    : "オフなら、画面を消しても・ほかのアプリを使っても録音は続きます。画面は電池をいちばん使うので、オフがおすすめです。";
   $("keepDays").addEventListener("change", () => {
     const v = Math.min(365, Math.max(1, Number($("keepDays").value) || 30));
     $("keepDays").value = v; settings.keepDays = v; autoDelete().then(render);
