@@ -93,7 +93,8 @@ const extOf = mime => mime.includes("mp4") ? "m4a" : mime.includes("ogg") ? "ogg
 const fileNameOf = rec => `${ymd(rec.createdAt)}_${(rec.subject || "授業").replace(/[\\/:*?"<>|\s]/g, "_")}.${extOf(rec.mime)}`;
 
 // ---------- 録音 ----------
-async function startRecording() {
+// contId を渡すと、その記録に「続きの録音」を足す（アプリを閉じたあとでも再開できる）
+async function startRecording(contId) {
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
     alert("このブラウザは録音に対応していません。Chrome（Android）か Safari（iPhone）で開いてください。"); return;
   }
@@ -107,26 +108,43 @@ async function startRecording() {
   const mime = pickMime();
   // 32kbps のモノラル：90分でおよそ20MB。声の聞き取りには十分な音質
   const recorder = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 });
-  const subject = currentSubject();
-  const rec = {
-    id: "r" + Date.now(), createdAt: Date.now(), subject, memo: $("memo").value.trim(),
-    mime: recorder.mimeType || mime || "audio/webm", status: "recording",
-    durationSec: 0, size: 0, audio: null, audioDeletedAt: null, keep: false, note: "", noteUpdatedAt: null,
-    photos: [], audioSent: null,
-  };
-  await putRec(rec);
+  let rec, subject;
+  if (contId) {
+    // 続きの録音：前の録音はそのまま残し、新しい分は「その2」「その3」…として同じ記録に足す
+    rec = await getRec(contId);
+    if (!rec) { stream.getTracks().forEach(t => t.stop()); return; }
+    Object.assign(rec, { status: "recording", cont: { mime: recorder.mimeType || mime || "audio/webm" } });
+    delete rec.recovered;
+    subject = rec.subject;
+    setSubjectUI(rec.subject); $("memo").value = rec.memo || "";
+    await putRec(rec);
+  } else {
+    subject = currentSubject();
+    rec = {
+      id: "r" + Date.now(), createdAt: Date.now(), subject, memo: $("memo").value.trim(),
+      mime: recorder.mimeType || mime || "audio/webm", status: "recording",
+      durationSec: 0, size: 0, audio: null, audioDeletedAt: null, keep: false, note: "", noteUpdatedAt: null,
+      photos: [], audioSent: null, more: [],
+    };
+    await putRec(rec);
+  }
   if (subject) rememberSubject(subject);
+  hideResume();
 
   // 切れはしの保存は順番に行い、停止したときは全部の保存が終わってからまとめる
   state.saving = Promise.resolve();
-  recorder.ondataavailable = e => { if (e.data && e.data.size) state.saving = state.saving.then(() => addChunk(rec.id, e.data)); };
+  recorder.ondataavailable = e => {
+    if (!e.data || !e.data.size) return;
+    const sec = Math.round(elapsed()); // アプリが閉じられたときに、どこまで録れたかを覚えておく
+    state.saving = state.saving.then(() => addChunk(rec.id, e.data)).then(() => localStorage.setItem("recSec:" + rec.id, String(sec)));
+  };
   recorder.onstop = () => finishRecording(rec.id);
   // スマホの都合（電話・画面ロックなど）でマイクが止められたら、そこまでの分を保存する
   recorder.onerror = () => interrupted("録音中にエラーが起きました");
   stream.getAudioTracks().forEach(t => t.addEventListener("ended", () => interrupted("マイクが止められました")));
   recorder.start(10000); // 10秒ごとに切れはしを保存する（書き込みの回数をへらして電池を節約）
 
-  Object.assign(state, { recorder, stream, recId: rec.id, startedAt: Date.now(), elapsedBefore: 0 });
+  Object.assign(state, { recorder, stream, recId: rec.id, startedAt: Date.now(), elapsedBefore: 0, baseSec: contId ? rec.durationSec || 0 : 0 });
   startTimer();
   startMeter(stream);
   if (settings.screenOn) await keepScreenOn();
@@ -137,7 +155,7 @@ async function startRecording() {
 function elapsed() {
   return state.elapsedBefore + (state.recorder?.state === "recording" ? (Date.now() - state.startedAt) / 1000 : 0);
 }
-function tick() { $("timer").textContent = hms(elapsed()); }
+function tick() { $("timer").textContent = hms((state.baseSec || 0) + elapsed()); }
 // 時計の表示は画面が見えているときだけ動かす（裏にいるあいだは止めて電池を節約。録音は続く）
 function startTimer() { stopTimer(); if (!document.hidden) { tick(); state.timerId = setInterval(tick, 1000); } }
 function stopTimer() { clearInterval(state.timerId); state.timerId = null; }
@@ -158,7 +176,9 @@ function showInterrupt() {
 function togglePause() {
   const r = state.recorder; if (!r) return;
   if (r.state === "recording") {
-    state.elapsedBefore = elapsed(); r.pause(); setRecUI("paused");
+    state.elapsedBefore = elapsed();
+    r.requestData(); // 一時停止の前に、そこまでの分を保存しておく（このままアプリを閉じても消えない）
+    r.pause(); setRecUI("paused");
   } else if (r.state === "paused") {
     state.startedAt = Date.now(); r.resume(); setRecUI("recording");
   }
@@ -180,17 +200,49 @@ async function finishRecording(recId) {
   await state.saving;
   const rec = await getRec(recId);
   const parts = await takeChunks(recId);
-  const blob = new Blob(parts, { type: rec.mime });
-  Object.assign(rec, { audio: blob, size: blob.size, status: "done", durationSec: Math.round(state.recId === recId ? state.elapsedBefore : rec.durationSec) });
+  const sec = Math.round(state.recId === recId ? state.elapsedBefore : Number(localStorage.getItem("recSec:" + recId)) || 0);
+  addSegment(rec, parts, sec);
   await putRec(rec);
+  localStorage.removeItem("recSec:" + recId);
   Object.assign(state, { recorder: null, stream: null, recId: null, stopping: false });
   setRecUI("idle");
   $("timer").textContent = hms(0);
-  toast(`保存しました（${hms(rec.durationSec)}・${mb(rec.size)}）`);
+  toast(`保存しました（合計 ${hms(rec.durationSec)}）`);
   state.openId = rec.id;
   await render();
   // ログイン中で「自動で送る」がオンなら、そのままノートブックへ送る
   if (settings.autoSend && Notebook.isConfigured() && Notebook.isSignedIn()) sendToNotebook(rec.id, false);
+}
+
+// 録音の切れはしを1本の音声にまとめて記録に入れる。続きの録音なら「その2」以降として足す
+function addSegment(rec, parts, sec) {
+  if (rec.cont) {
+    const blob = new Blob(parts, { type: rec.cont.mime });
+    (rec.more = rec.more || []).push({ id: "s" + Date.now(), audio: blob, mime: rec.cont.mime, size: blob.size, durationSec: sec, sent: null });
+    rec.durationSec = (rec.durationSec || 0) + sec;
+    delete rec.cont;
+  } else {
+    const blob = new Blob(parts, { type: rec.mime });
+    Object.assign(rec, { audio: blob, size: blob.size, durationSec: sec });
+  }
+  rec.noAudio = false;
+  rec.status = "done";
+}
+// 録音画面の「前回の続きを録音」の案内
+function showResume(rec) {
+  $("resumeText").textContent = `前回の録音が途中で止まっています（${rec.subject || "科目なし"}${rec.memo ? "｜" + rec.memo : ""}・${hms(rec.durationSec)}まで保存済み）`;
+  $("resumeBox").dataset.id = rec.id; $("resumeBox").hidden = false;
+}
+function hideResume() { $("resumeBox").hidden = true; }
+$("resumeBtn").addEventListener("click", () => { if (!state.recorder) startRecording($("resumeBox").dataset.id); });
+$("resumeClose").addEventListener("click", hideResume);
+// 科目の選択欄に、指定の科目を出す（一覧になければ「その他」に入れる）
+function setSubjectUI(s) {
+  const sel = $("subjectSelect");
+  if (!s) sel.value = "";
+  else if (subjects().includes(s)) sel.value = s;
+  else { sel.value = OTHER; $("subject").value = s; }
+  $("subject").hidden = sel.value !== OTHER;
 }
 
 // アプリが途中で閉じた・落ちた録音を、保存済みの切れはしから復元する
@@ -198,16 +250,21 @@ async function recoverUnfinished() {
   for (const rec of await allRecs()) {
     if (rec.status !== "recording") continue;
     const parts = await takeChunks(rec.id);
+    const sec = Number(localStorage.getItem("recSec:" + rec.id)) || parts.length * 10;
+    localStorage.removeItem("recSec:" + rec.id);
     if (!parts.length) {
+      const cont = !!rec.cont; delete rec.cont;
+      // 続きの録音で何も残っていなければ、前の分だけの記録に戻す
+      if (cont) { rec.status = "done"; await putRec(rec); continue; }
       // 音声が1つも残っていなくても、写真があれば「写真だけの記録」として残す
       if ((rec.photos || []).length) { Object.assign(rec, { status: "done", noAudio: true }); await putRec(rec); }
       else await deleteRec(rec.id);
       continue;
     }
-    const blob = new Blob(parts, { type: rec.mime });
-    Object.assign(rec, { audio: blob, size: blob.size, status: "done", recovered: true, durationSec: parts.length * 5 });
+    addSegment(rec, parts, sec);
+    rec.recovered = true;
     await putRec(rec);
-    toast("途中で止まった録音を復元しました");
+    showResume(rec);
   }
 }
 
@@ -239,6 +296,8 @@ function releaseScreen() { state.wakeLock?.release?.(); state.wakeLock = null; }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopTimer(); state.audioCtx?.suspend?.();
+    // 裏に回ったら、そこまでの分をすぐ保存する（このままアプリを閉じられても、続きから録れる）
+    if (state.recorder?.state === "recording") try { state.recorder.requestData(); } catch {}
   } else {
     if (state.recorder) {
       if (state.stream?.getAudioTracks().some(t => t.readyState === "ended")) interrupted("画面が消えている間にマイクが止められました");
@@ -372,8 +431,10 @@ async function autoDelete() {
   for (const rec of await allRecs()) {
     if (rec.keep || rec.status !== "done" || rec.createdAt >= limit) continue;
     const photos = (rec.photos || []).filter(p => p.blob);
-    if (!rec.audio && !photos.length) continue;
-    if (rec.audio) { rec.audio = null; rec.audioDeletedAt = Date.now(); }
+    const more = (rec.more || []).filter(m => m.audio);
+    if (!rec.audio && !photos.length && !more.length) continue;
+    if (rec.audio || more.length) { rec.audio = null; rec.audioDeletedAt = Date.now(); }
+    more.forEach(m => { m.audio = null; });
     photos.forEach(p => { p.blob = null; p.deletedAt = Date.now(); });
     await putRec(rec); n++;
   }
@@ -494,6 +555,13 @@ async function sendToNotebook(recId, interactive) {
       const src = await Notebook.upload(nbName, rec.audio, rec.mime.split(";")[0], `${displayBase(rec)} 録音.${extOf(rec.mime)}`);
       rec = await getRec(recId); rec.audioSent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() }; await putRec(rec); sentCount++;
     }
+    // 続きの録音（その2、その3…）
+    for (const m of (rec.more || []).filter(m => m.audio && !m.sent)) {
+      const no = rec.more.findIndex(x => x.id === m.id) + 2;
+      const src = await Notebook.upload(nbName, m.audio, m.mime.split(";")[0], `${displayBase(rec)} 録音その${no}.${extOf(m.mime)}`);
+      rec = await getRec(recId); const t = rec.more.find(x => x.id === m.id);
+      t.sent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() }; await putRec(rec); sentCount++;
+    }
     const photos = (rec.photos || []).filter(p => p.blob && !p.sent);
     for (const p of photos) {
       const no = rec.photos.findIndex(x => x.id === p.id) + 1;
@@ -520,7 +588,7 @@ async function watchProcessing(recId) {
     // アプリが裏にいるあいだは確かめない（戻ってきたら再開）
     if (document.hidden) await new Promise(r => document.addEventListener("visibilitychange", r, { once: true }));
     const rec = await getRec(recId); if (!rec) return;
-    const items = [rec.audioSent, ...(rec.photos || []).map(p => p.sent)].filter(s => s && s.state === "PROCESSING");
+    const items = [rec.audioSent, ...(rec.more || []).map(m => m.sent), ...(rec.photos || []).map(p => p.sent)].filter(s => s && s.state === "PROCESSING");
     if (!items.length) return;
     for (const s of items) {
       try { const r = await Notebook.sourceState(s.name); s.state = r.state || s.state; s.error = r.error; } catch { return; }
@@ -532,6 +600,7 @@ async function watchProcessing(recId) {
 function sendSummary(rec) {
   const items = [];
   if (rec.audio || rec.audioSent) items.push(rec.audioSent);
+  (rec.more || []).forEach(m => { if (m.audio || m.sent) items.push(m.sent); });
   (rec.photos || []).forEach(p => { if (p.blob || p.sent) items.push(p.sent); });
   const total = items.length, sent = items.filter(Boolean);
   return { total, sent: sent.length, unsent: total - sent.length,
@@ -548,7 +617,7 @@ async function render() {
   list.innerHTML = recs.map(rec => {
     const left = Math.ceil((rec.createdAt + settings.keepDays * DAY - Date.now()) / DAY);
     const photos = rec.photos || [];
-    const hasMedia = rec.audio || photos.some(p => p.blob);
+    const hasMedia = rec.audio || photos.some(p => p.blob) || (rec.more || []).some(m => m.audio);
     const sum = sendSummary(rec);
     const tags = [
       sending.has(rec.id) ? `<span class="tag">送信中…</span>`
@@ -565,7 +634,7 @@ async function render() {
       <div class="item-head" data-act="toggle">
         <div>
           <div class="item-title">${esc(rec.subject || "（科目なし）")}${rec.memo ? "｜" + esc(rec.memo) : ""}</div>
-          <div class="item-meta">${ymd(rec.createdAt)}${rec.noAudio ? "・写真のみ" : "・" + hms(rec.durationSec)}${rec.audio ? "・" + mb(rec.size) : ""}</div>
+          <div class="item-meta">${ymd(rec.createdAt)}${rec.noAudio ? "・写真のみ" : "・" + hms(rec.durationSec)}${rec.audio ? "・" + mb(rec.size + (rec.more || []).reduce((a, m) => a + (m.audio ? m.size : 0), 0)) : ""}${rec.more?.length ? `・${rec.more.length + 1}回に分けて録音` : ""}</div>
         </div>
         <div style="text-align:right">${tags}</div>
       </div>
@@ -574,11 +643,15 @@ async function render() {
   }).join("");
   const rec = state.openId && recs.find(r => r.id === state.openId);
   if (!rec) return;
-  const audioEl = list.querySelector(".detail audio");
+  const audioEl = list.querySelector(".detail audio:not([data-seg])");
   if (rec.audio && audioEl) {
     const u = URL.createObjectURL(rec.audio); state.urls.push(u);
     audioEl.src = u; fixDuration(audioEl);
   }
+  list.querySelectorAll(".detail audio[data-seg]").forEach(a => {
+    const m = (rec.more || []).find(x => x.id === a.dataset.seg);
+    if (m?.audio) { const u = URL.createObjectURL(m.audio); state.urls.push(u); a.src = u; fixDuration(a); }
+  });
   list.querySelectorAll(".detail img[data-photo]").forEach(img => {
     const p = rec.photos.find(x => x.id === img.dataset.photo);
     if (p?.blob) { const u = URL.createObjectURL(p.blob); state.urls.push(u); img.src = u; }
@@ -595,6 +668,9 @@ function detailHtml(rec) {
     <audio controls preload="metadata"></audio>
     <div class="item-meta">録音：${stateLabel(rec.audioSent)}${rec.audioSent?.error ? "（" + esc(rec.audioSent.error) + "）" : ""}</div>`
     : rec.noAudio ? "" : `<p class="hint">音声は${rec.audioDeletedAt ? ymd(rec.audioDeletedAt) + "に" : ""}この端末から削除済みです${rec.audioSent ? "（ノートブックには送ってあります）" : ""}。</p>`;
+  const morePart = (rec.more || []).map((m, i) => m.audio ? `
+    <div class="item-meta" style="margin-top:8px">続きの録音（その${i + 2}・${hms(m.durationSec)}）：${stateLabel(m.sent)}${m.sent?.error ? "（" + esc(m.sent.error) + "）" : ""}</div>
+    <audio controls preload="metadata" data-seg="${m.id}"></audio>` : "").join("");
   const photoPart = `<div class="photos">${photos.map((p, i) => p.blob
       ? `<figure><img data-photo="${p.id}" alt="写真${i + 1}"><figcaption>${stateLabel(p.sent)}<button class="mini" data-act="delPhoto" data-photo="${p.id}" title="この写真を削除">✕</button></figcaption></figure>`
       : `<figure class="gone"><div>削除済み</div><figcaption>${p.sent ? "送信済み" : ""}</figcaption></figure>`).join("")}
@@ -606,6 +682,8 @@ function detailHtml(rec) {
       <div><label>メモ</label><input data-field="memo" value="${esc(rec.memo)}"></div>
     </div>
     ${audioPart}
+    ${morePart}
+    <div class="btns"><button data-act="resume">⏺ この授業の続きを録音</button></div>
     ${photoPart}
     <div class="btns">
       <button class="primary" data-act="send" ${busy || !sum.unsent ? "disabled" : ""}>${busy ? "送信中…" : sum.unsent ? `📤 ノートブックに送る（${sum.unsent}件）` : "📤 送信済み"}</button>
@@ -616,7 +694,7 @@ function detailHtml(rec) {
       <summary>その他</summary>
       <div class="btns">
         ${rec.audio ? `<button data-act="download">音声を保存</button><button data-act="gemini">✨ Gemini アプリで開く</button>` : ""}
-        ${rec.audio || photos.some(p => p.blob) ? `<button data-act="keep">${rec.keep ? "自動削除に戻す" : "音声・写真を残す"}</button>` : ""}
+        ${rec.audio || photos.some(p => p.blob) || (rec.more || []).some(m => m.audio) ? `<button data-act="keep">${rec.keep ? "自動削除に戻す" : "音声・写真を残す"}</button>` : ""}
         <button class="danger" data-act="delete">この記録を削除</button>
       </div>
       <label style="margin-top:10px">自分のメモ（この端末だけに保存）</label>
@@ -645,6 +723,10 @@ $("list").addEventListener("click", async e => {
   if (act === "toggle") { state.openId = state.openId === id ? null : id; return render(); }
   const rec = await getRec(id);
   if (act === "send") sendToNotebook(id, true);
+  if (act === "resume") {
+    if (state.recorder) return toast("いまの録音を止めてから続きを録ってください");
+    window.scrollTo({ top: 0, behavior: "smooth" }); startRecording(id);
+  }
   if (act === "openNb") window.open(Notebook.openUrl(rec.notebook || Notebook.notebookNameOf(rec.subject)), "_blank");
   if (act === "addPhoto") { photoTarget = id; $("photoInput").click(); }
   if (act === "delPhoto") {
@@ -653,6 +735,7 @@ $("list").addEventListener("click", async e => {
   }
   if (act === "resendFailed") {
     if (rec.audioSent?.state === "FAILED") rec.audioSent = null;
+    (rec.more || []).forEach(m => { if (m.sent?.state === "FAILED") m.sent = null; });
     (rec.photos || []).forEach(p => { if (p.sent?.state === "FAILED") p.sent = null; });
     await putRec(rec); sendToNotebook(id, true);
   }

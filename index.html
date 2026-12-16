@@ -68,6 +68,7 @@
   .photos .gone div { display: flex; align-items: center; justify-content: center; background: #eee; color: #777; font-size: .8rem; }
   .photos figcaption { font-size: .72rem; color: var(--sub); display: flex; justify-content: space-between; align-items: center; }
   .addphoto { font-size: .8rem; color: var(--main); background: var(--main-soft); border-style: dashed; }
+  .resume { background: #fff6e0; border: 1px solid #f2b84b; border-radius: 12px; padding: 10px 12px; margin: 10px 0; font-size: .92rem; }
   .subj-row { display: flex; align-items: center; gap: 6px; padding: 6px 0; border-top: 1px solid var(--line); }
   .subj-row:first-child { border-top: 0; }
   .subj-row span { flex: 1; }
@@ -92,6 +93,13 @@
       <div>
         <label for="memo">メモ（回・単元など）</label>
         <input id="memo" placeholder="例：第5回 光合成">
+      </div>
+    </div>
+    <div id="resumeBox" class="resume" hidden>
+      <div id="resumeText"></div>
+      <div class="btns" style="justify-content:center">
+        <button id="resumeBtn" class="primary">⏺ 続きを録音</button>
+        <button id="resumeClose">閉じる</button>
       </div>
     </div>
     <button id="recBtn">録音開始</button>
