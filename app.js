@@ -93,6 +93,33 @@ const extOf = mime => mime.includes("mp4") ? "m4a" : mime.includes("ogg") ? "ogg
 const fileNameOf = rec => `${ymd(rec.createdAt)}_${(rec.subject || "授業").replace(/[\\/:*?"<>|\s]/g, "_")}.${extOf(rec.mime)}`;
 
 // ---------- 録音 ----------
+// ---------- 録音の経過メモ（止まった原因を調べるため） ----------
+// 録音中の出来事（開始・一時停止・画面が裏に回った・マイクが止められた など）を時刻つきで残す
+const hm = t => new Date(t).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+function recLog(id, ev) {
+  if (!id) return;
+  const key = "recLog:" + id;
+  const log = JSON.parse(localStorage.getItem(key) || "[]");
+  log.push([Date.now(), ev]);
+  localStorage.setItem(key, JSON.stringify(log.slice(-300)));
+}
+// 経過メモを記録に移す（録音が終わったとき・復元したとき）
+function moveLog(rec) {
+  const key = "recLog:" + rec.id;
+  const log = JSON.parse(localStorage.getItem(key) || "[]");
+  rec.log = [...(rec.log || []), ...log].slice(-500);
+  localStorage.removeItem(key);
+}
+const LOG_LABEL = { start: "録音開始", cont: "続きの録音を開始", pause: "一時停止", resume: "再開", hidden: "画面が裏に回った（画面オフ・ほかのアプリ）", visible: "画面に戻った", mute: "マイクの音が止められた", unmute: "マイクの音が戻った", ended: "マイクが止められた", error: "録音エラー", stop: "停止して保存", lost: "アプリが閉じられた（スマホに止められた可能性）" };
+// 改善案を送るときに添える「いちばん新しい録音」の要約（画面に出している一覧から作る）
+window.lastRecSummary = () => {
+  const r = state.lastRecs?.[0]; if (!r) return "";
+  return `${ymd(r.createdAt)}・${hms(r.durationSec)}・${(r.more || []).length + 1}回・復元${r.recovered ? "あり" : "なし"}\n` + logText(r);
+};
+function logText(rec) {
+  return (rec.log || []).map(([t, ev]) => `${ymd(t).slice(5)} ${hm(t)} ${LOG_LABEL[ev.split(":")[0]] || ev}${ev.includes(":") ? "（" + ev.split(":").slice(1).join(":") + "）" : ""}`).join("\n");
+}
+
 // contId を渡すと、その記録に「続きの録音」を足す（アプリを閉じたあとでも再開できる）
 async function startRecording(contId) {
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
@@ -130,18 +157,28 @@ async function startRecording(contId) {
   }
   if (subject) rememberSubject(subject);
   hideResume();
+  recLog(rec.id, contId ? "cont" : "start");
+  // 同じ録音を、別の画面（アプリを2つ開いたときなど）が「途中で止まった録音」とまちがえて片付けないように、鍵をかけておく
+  navigator.locks?.request("rec-" + rec.id, () => new Promise(res => { state.releaseLock = res; }));
 
   // 切れはしの保存は順番に行い、停止したときは全部の保存が終わってからまとめる
   state.saving = Promise.resolve();
   recorder.ondataavailable = e => {
     if (!e.data || !e.data.size) return;
     const sec = Math.round(elapsed()); // アプリが閉じられたときに、どこまで録れたかを覚えておく
-    state.saving = state.saving.then(() => addChunk(rec.id, e.data)).then(() => localStorage.setItem("recSec:" + rec.id, String(sec)));
+    state.saving = state.saving.then(() => addChunk(rec.id, e.data)).then(() => {
+      localStorage.setItem("recSec:" + rec.id, String(sec));
+      localStorage.setItem("recLast:" + rec.id, String(Date.now())); // 最後に保存できた時刻
+    });
   };
   recorder.onstop = () => finishRecording(rec.id);
   // スマホの都合（電話・画面ロックなど）でマイクが止められたら、そこまでの分を保存する
-  recorder.onerror = () => interrupted("録音中にエラーが起きました");
-  stream.getAudioTracks().forEach(t => t.addEventListener("ended", () => interrupted("マイクが止められました")));
+  recorder.onerror = e => { recLog(rec.id, "error:" + (e.error?.name || "")); interrupted("録音中にエラーが起きました"); };
+  stream.getAudioTracks().forEach(t => {
+    t.addEventListener("ended", () => { recLog(rec.id, "ended"); interrupted("マイクが止められました"); });
+    t.addEventListener("mute", () => recLog(rec.id, "mute"));
+    t.addEventListener("unmute", () => recLog(rec.id, "unmute"));
+  });
   recorder.start(10000); // 10秒ごとに切れはしを保存する（書き込みの回数をへらして電池を節約）
 
   Object.assign(state, { recorder, stream, recId: rec.id, startedAt: Date.now(), elapsedBefore: 0, baseSec: contId ? rec.durationSec || 0 : 0 });
@@ -177,15 +214,17 @@ function togglePause() {
   const r = state.recorder; if (!r) return;
   if (r.state === "recording") {
     state.elapsedBefore = elapsed();
+    recLog(state.recId, "pause");
     r.requestData(); // 一時停止の前に、そこまでの分を保存しておく（このままアプリを閉じても消えない）
     r.pause(); setRecUI("paused");
   } else if (r.state === "paused") {
-    state.startedAt = Date.now(); r.resume(); setRecUI("recording");
+    state.startedAt = Date.now(); r.resume(); setRecUI("recording"); recLog(state.recId, "resume");
   }
 }
 
 function stopRecording() {
   const r = state.recorder; if (!r) return;
+  recLog(state.recId, "stop");
   state.elapsedBefore = elapsed();
   if (r.state !== "inactive") r.stop();
   state.stream.getTracks().forEach(t => t.stop());
@@ -201,9 +240,13 @@ async function finishRecording(recId) {
   const rec = await getRec(recId);
   const parts = await takeChunks(recId);
   const sec = Math.round(state.recId === recId ? state.elapsedBefore : Number(localStorage.getItem("recSec:" + recId)) || 0);
-  addSegment(rec, parts, sec);
+  // 念のため：前の録音が入っているのに「続き」の印がなければ、上書きせずに続きとして足す
+  if (rec.audio && !rec.cont) rec.cont = { mime: rec.mime };
+  if (parts.length) addSegment(rec, parts, sec); else { delete rec.cont; rec.status = "done"; }
+  moveLog(rec);
   await putRec(rec);
-  localStorage.removeItem("recSec:" + recId);
+  localStorage.removeItem("recSec:" + recId); localStorage.removeItem("recLast:" + recId);
+  state.releaseLock?.(); state.releaseLock = null;
   Object.assign(state, { recorder: null, stream: null, recId: null, stopping: false });
   setRecUI("idle");
   $("timer").textContent = hms(0);
@@ -230,9 +273,15 @@ function addSegment(rec, parts, sec) {
 }
 // 録音画面の「前回の続きを録音」の案内
 function showResume(rec) {
-  $("resumeText").textContent = `前回の録音が途中で止まっています（${rec.subject || "科目なし"}${rec.memo ? "｜" + rec.memo : ""}・${hms(rec.durationSec)}まで保存済み）`;
+  $("resumeText").textContent = `前回の録音が途中で止まっています（${rec.subject || "科目なし"}${rec.memo ? "｜" + rec.memo : ""}・${hms(rec.durationSec)}まで保存済み${rec.lostAt ? "。" + hm(rec.lostAt) + "ごろにアプリが閉じられたようです" : ""}）`;
+  // 画面オフのあいだにスマホに止められた可能性が高いときは、画面をつけたままにする設定をすすめる
+  $("resumeTip").hidden = settings.screenOn;
   $("resumeBox").dataset.id = rec.id; $("resumeBox").hidden = false;
 }
+$("resumeScreenOn").addEventListener("click", () => {
+  settings.screenOn = true; $("screenOn").checked = true; $("resumeTip").hidden = true;
+  toast("録音中は画面をつけたままにします");
+});
 function hideResume() { $("resumeBox").hidden = true; }
 $("resumeBtn").addEventListener("click", () => { if (!state.recorder) startRecording($("resumeBox").dataset.id); });
 $("resumeClose").addEventListener("click", hideResume);
@@ -247,11 +296,17 @@ function setSubjectUI(s) {
 
 // アプリが途中で閉じた・落ちた録音を、保存済みの切れはしから復元する
 async function recoverUnfinished() {
+  const held = new Set(((await navigator.locks?.query?.())?.held || []).map(l => l.name));
   for (const rec of await allRecs()) {
     if (rec.status !== "recording") continue;
+    if (held.has("rec-" + rec.id)) continue; // 別の画面でいま録音中のものはさわらない
     const parts = await takeChunks(rec.id);
     const sec = Number(localStorage.getItem("recSec:" + rec.id)) || parts.length * 10;
-    localStorage.removeItem("recSec:" + rec.id);
+    const last = Number(localStorage.getItem("recLast:" + rec.id)) || 0;
+    localStorage.removeItem("recSec:" + rec.id); localStorage.removeItem("recLast:" + rec.id);
+    if (last) { recLog(rec.id, "lost:最後に保存できたのは " + hm(last)); rec.lostAt = last; }
+    moveLog(rec);
+    if (rec.audio && !rec.cont && parts.length) rec.cont = { mime: rec.mime };
     if (!parts.length) {
       const cont = !!rec.cont; delete rec.cont;
       // 続きの録音で何も残っていなければ、前の分だけの記録に戻す
@@ -294,6 +349,7 @@ async function keepScreenOn() {
 function releaseScreen() { state.wakeLock?.release?.(); state.wakeLock = null; }
 // アプリが裏に回ったら、表示のための処理（時計・音量メーター）を止める。録音そのものは続く
 document.addEventListener("visibilitychange", () => {
+  if (state.recId) recLog(state.recId, document.hidden ? "hidden" : "visible");
   if (document.hidden) {
     stopTimer(); state.audioCtx?.suspend?.();
     // 裏に回ったら、そこまでの分をすぐ保存する（このままアプリを閉じられても、続きから録れる）
@@ -610,6 +666,7 @@ function sendSummary(rec) {
 // ---------- 一覧の表示 ----------
 async function render() {
   const recs = (await allRecs()).filter(r => r.status === "done").sort((a, b) => b.createdAt - a.createdAt);
+  state.lastRecs = recs;
   const list = $("list");
   state.urls = state.urls || [];
   state.urls.forEach(u => URL.revokeObjectURL(u)); state.urls = [];
@@ -697,6 +754,7 @@ function detailHtml(rec) {
         ${rec.audio || photos.some(p => p.blob) || (rec.more || []).some(m => m.audio) ? `<button data-act="keep">${rec.keep ? "自動削除に戻す" : "音声・写真を残す"}</button>` : ""}
         <button class="danger" data-act="delete">この記録を削除</button>
       </div>
+      ${rec.log?.length ? `<details style="margin-top:10px"><summary class="hint">録音の経過（止まったときの確認用）</summary><pre class="hint" style="white-space:pre-wrap;margin:6px 0">${esc(logText(rec))}</pre></details>` : ""}
       <label style="margin-top:10px">自分のメモ（この端末だけに保存）</label>
       <textarea data-field="note" placeholder="気づいたこと、先生の言葉、Gemini の結果など">${esc(rec.note)}</textarea>
       <div class="btns"><button data-act="copyNote">メモをコピー</button></div>

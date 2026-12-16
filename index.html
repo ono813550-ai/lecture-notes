@@ -101,6 +101,10 @@
         <button id="resumeBtn" class="primary">⏺ 続きを録音</button>
         <button id="resumeClose">閉じる</button>
       </div>
+      <div id="resumeTip" hidden style="margin-top:8px">
+        画面を消しているあいだに、スマホが電池節約のためにアプリを止めた可能性があります。録音中は画面をつけたままにすると止まりにくくなります。
+        <div class="btns" style="justify-content:center"><button id="resumeScreenOn">画面をつけたままにする</button></div>
+      </div>
     </div>
     <button id="recBtn">録音開始</button>
     <div id="timer">00:00:00</div>
@@ -173,6 +177,9 @@ window.FEEDBACK = {
     自動で送る: localStorage.getItem("autoSend") !== "0",
     削除までの日数: Number(localStorage.getItem("keepDays")) || 30,
     ログイン中: !!(window.Notebook && Notebook.isSignedIn()),
+    画面をつけたまま: localStorage.getItem("screenOn"),
+    // 不具合を調べるため、いちばん新しい録音の経過も送る
+    最新の録音の経過: (window.lastRecSummary && lastRecSummary()) || "",
   }),
   getScreen: () => document.querySelector("details")?.open ? "設定" : "ホーム",
 };
