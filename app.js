@@ -949,6 +949,31 @@ function initSettings() {
 $("recBtn").addEventListener("click", () => state.recorder ? stopRecording() : startRecording());
 $("pauseBtn").addEventListener("click", togglePause);
 
+// ---------- 自動更新 ----------
+// 新しい版が公開されたら、自動で切りかえる。録音中・送信中は待って、終わってから切りかえる
+let updateReady = false;
+function busyNow() { return !!state.recorder || sending.size > 0; }
+function applyUpdate() {
+  if (!updateReady) return;
+  if (busyNow()) return setTimeout(applyUpdate, 5000);
+  sessionStorage.setItem("justUpdated", "1");
+  location.reload();
+}
+async function setupAutoUpdate() {
+  const hadController = !!navigator.serviceWorker.controller; // はじめて開いたときは切りかえ不要
+  const reg = await navigator.serviceWorker.register("sw.js").catch(() => null);
+  if (!reg) return;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) return;
+    updateReady = true; applyUpdate();
+  });
+  // アプリに戻ってきたとき・1時間ごとに、新しい版がないか確かめる
+  const check = () => reg.update().catch(() => {});
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
+  setInterval(check, 3600e3);
+  if (sessionStorage.getItem("justUpdated")) { sessionStorage.removeItem("justUpdated"); toast("新しい版に更新しました"); }
+}
+
 (async function init() {
   fillSubjects();
   initSettings();
@@ -961,5 +986,5 @@ $("pauseBtn").addEventListener("click", togglePause);
   if (Notebook.isSignedIn()) for (const r of await allRecs()) {
     if ([r.audioSent, ...(r.photos || []).map(p => p.sent)].some(s => s?.state === "PROCESSING")) watchProcessing(r.id);
   }
-  if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js");
+  if ("serviceWorker" in navigator && location.protocol !== "file:") setupAutoUpdate();
 })();
