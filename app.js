@@ -114,7 +114,9 @@ const LOG_LABEL = { start: "録音開始", cont: "続きの録音を開始", pau
 // 改善案を送るときに添える「いちばん新しい録音」の要約（画面に出している一覧から作る）
 window.lastRecSummary = () => {
   const r = state.lastRecs?.[0]; if (!r) return "";
-  return `${ymd(r.createdAt)}・${hms(r.durationSec)}・${(r.more || []).length + 1}回・復元${r.recovered ? "あり" : "なし"}\n` + logText(r);
+  const err = (state.lastRecs || []).find(x => x.sendError && sendSummary(x).unsent);
+  return `${ymd(r.createdAt)}・${hms(r.durationSec)}・${(r.more || []).length + 1}回・復元${r.recovered ? "あり" : "なし"}\n` + logText(r)
+    + (err ? `\n【送れなかった理由（${err.subject}）】${err.sendError.msg}` : "");
 };
 function logText(rec) {
   return (rec.log || []).map(([t, ev]) => `${ymd(t).slice(5)} ${hm(t)} ${LOG_LABEL[ev.split(":")[0]] || ev}${ev.includes(":") ? "（" + ev.split(":").slice(1).join(":") + "）" : ""}`).join("\n");
@@ -254,6 +256,8 @@ async function finishRecording(recId) {
   state.openId = rec.id;
   await render();
   // ログイン中で「自動で送る」がオンなら、そのままノートブックへ送る
+  await state.signingIn; // 停止ボタンを押したときに始めたログインが終わるのを待つ
+  state.signingIn = null;
   if (settings.autoSend && Notebook.isConfigured() && Notebook.isSignedIn()) sendToNotebook(rec.id, false);
 }
 
@@ -719,29 +723,39 @@ async function sendToNotebook(recId, interactive) {
     let rec = await getRec(recId);
     const nbName = await Notebook.notebookFor(rec.subject);
     rec.notebook = nbName; await putRec(rec);
+    // 1つ送れなくても（大きすぎるファイルなど）、ほかのものは送る。送れなかった理由は記録に残す
+    const errors = [];
+    const tryUpload = async (label, blob, mime, name, setSent) => {
+      try {
+        const src = await Notebook.upload(nbName, blob, mime, name);
+        rec = await getRec(recId); setSent(rec, { name: src.name, state: src.state || "PROCESSING", at: Date.now() }); await putRec(rec); sentCount++;
+      } catch (e) {
+        errors.push(`${label}：${e.message}`);
+        if (e.status === 401 || /ログイン/.test(e.message)) throw e; // ログインが切れたら、残りも送れないのでやめる
+      }
+    };
     if (rec.audio && !rec.audioSent) {
-      const src = await Notebook.upload(nbName, rec.audio, rec.mime.split(";")[0], `${displayBase(rec)} 録音.${(rec.imported && extOfName(rec.imported)) || extOf(rec.mime)}`);
-      rec = await getRec(recId); rec.audioSent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() }; await putRec(rec); sentCount++;
+      await tryUpload("録音", rec.audio, rec.mime.split(";")[0], `${displayBase(rec)} 録音.${(rec.imported && extOfName(rec.imported)) || extOf(rec.mime)}`, (r, s) => { r.audioSent = s; });
     }
-    // 続きの録音（その2、その3…）
+    // 続きの録音・追加した録音（その2、その3…）
     for (const m of (rec.more || []).filter(m => m.audio && !m.sent)) {
       const no = rec.more.findIndex(x => x.id === m.id) + 2;
-      const src = await Notebook.upload(nbName, m.audio, m.mime.split(";")[0], `${displayBase(rec)} 録音その${no}.${(m.imported && extOfName(m.imported)) || extOf(m.mime)}`);
-      rec = await getRec(recId); const t = rec.more.find(x => x.id === m.id);
-      t.sent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() }; await putRec(rec); sentCount++;
+      await tryUpload(`録音その${no}`, m.audio, m.mime.split(";")[0], `${displayBase(rec)} 録音その${no}.${(m.imported && extOfName(m.imported)) || extOf(m.mime)}`, (r, s) => { const t = r.more.find(x => x.id === m.id); if (t) t.sent = s; });
     }
-    const photos = (rec.photos || []).filter(p => p.blob && !p.sent);
-    for (const p of photos) {
+    for (const p of (rec.photos || []).filter(p => p.blob && !p.sent)) {
       const no = rec.photos.findIndex(x => x.id === p.id) + 1;
-      const src = await Notebook.upload(nbName, p.blob, p.mime, `${displayBase(rec)} 写真${no}.jpg`);
-      rec = await getRec(recId);
-      const target = rec.photos.find(x => x.id === p.id);
-      if (target) target.sent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() };
-      await putRec(rec); sentCount++;
+      await tryUpload(`写真${no}`, p.blob, p.mime, `${displayBase(rec)} 写真${no}.jpg`, (r, s) => { const t = r.photos.find(x => x.id === p.id); if (t) t.sent = s; });
     }
-    toast(sentCount ? `ノートブック「${rec.subject || "授業ノート"}」に${sentCount}件送りました` : "送るものはありません（全部送信済み）");
+    rec = await getRec(recId);
+    rec.sendError = errors.length ? { msg: errors.join("\n"), at: Date.now() } : null;
+    await putRec(rec);
+    if (errors.length) alert(`ノートブック「${rec.subject}」に${sentCount}件送りましたが、送れなかったものがあります。\n\n${errors.join("\n")}`);
+    else toast(sentCount ? `ノートブック「${rec.subject}」に${sentCount}件送りました` : "送るものはありません（全部送信済み）");
   } catch (e) {
-    alert("ノートブックに送れませんでした。\n" + e.message);
+    const r = await getRec(recId);
+    if (r) { r.sendError = { msg: e.message, at: Date.now() }; await putRec(r); }
+    if (interactive) alert("ノートブックに送れませんでした。\n" + e.message);
+    else toast("ノートブックに送れませんでした（記録を開くと理由が見られます）");
   } finally {
     sending.delete(recId);
     await render();
@@ -782,6 +796,7 @@ function sendSummary(rec) {
 
 // ---------- 一覧の表示 ----------
 async function render() {
+  updatePending();
   const recs = (await allRecs()).filter(r => r.status === "done").sort((a, b) => b.createdAt - a.createdAt);
   state.lastRecs = recs;
   const list = $("list");
@@ -796,6 +811,7 @@ async function render() {
     const tags = [
       sending.has(rec.id) ? `<span class="tag">送信中…</span>`
         : sum.unsent && !rec.subject?.trim() ? `<span class="tag warn">科目を選んでください</span>`
+        : sum.unsent && rec.sendError ? `<span class="tag warn">送れませんでした</span>`
         : !sum.total ? "" : sum.failed ? `<span class="tag warn">送信失敗${sum.failed}</span>`
         : sum.unsent ? `<span class="tag">未送信${sum.unsent}</span>`
         : sum.processing ? `<span class="tag">ノートブック処理中</span>` : `<span class="tag done">ノートブック送信済み</span>`,
@@ -868,6 +884,7 @@ function detailHtml(rec) {
       <button class="primary" data-act="send" ${busy || !sum.unsent ? "disabled" : ""}>${busy ? "送信中…" : sum.unsent ? `📤 ノートブックに送る（${sum.unsent}件）` : "📤 送信済み"}</button>
       ${nbName ? `<button data-act="openNb">📘 ノートブックを開く</button>` : ""}
     </div>
+    ${rec.sendError && sum.unsent ? `<p class="hint" style="color:var(--rec);white-space:pre-wrap">前回送れなかった理由（${ymd(rec.sendError.at).slice(5)} ${hm(rec.sendError.at)}）：\n${esc(rec.sendError.msg)}</p>` : ""}
     ${sum.failed ? `<p class="hint" style="color:var(--rec)">送信に失敗したものがあります。「送り直す」で、もう一度送れます。</p><div class="btns"><button data-act="resendFailed">失敗したものを送り直す</button></div>` : ""}
     <details class="more">
       <summary>その他</summary>
@@ -997,7 +1014,40 @@ function initSettings() {
 }
 
 // ---------- はじめに ----------
-$("recBtn").addEventListener("click", () => state.recorder ? stopRecording() : startRecording());
+$("recBtn").addEventListener("click", () => {
+  if (!state.recorder) return startRecording();
+  // 保存したらすぐ送れるように、ログインが切れていたら停止ボタンを押したこの時にログインする（あとからだとログイン画面が出せない）
+  if (settings.autoSend && Notebook.isConfigured() && !Notebook.isSignedIn()) {
+    state.signingIn = Notebook.signIn().then(renderAccount).catch(() => {});
+  }
+  stopRecording();
+});
+// ---------- まだ送っていない記録 ----------
+// 送る対象：科目が決まっていて、まだ送っていないものがある記録
+async function pendingRecs() {
+  return (await allRecs()).filter(r => r.status === "done" && r.subject?.trim() && sendSummary(r).unsent > 0);
+}
+async function updatePending() {
+  const list = await pendingRecs();
+  const busy = sending.size > 0;
+  $("pendingBox").hidden = !list.length || busy;
+  if (!list.length) return;
+  $("pendingText").textContent = `ノートブックにまだ送っていない授業の記録が${list.length}件あります。`;
+  $("pendingBtn").textContent = Notebook.isSignedIn() ? "📤 まとめて送る" : "📤 ログインしてまとめて送る";
+}
+// auto=true（開いたとき・戻ってきたとき）は、前に送れなかった記録は飛ばす（同じエラーを何度も出さないため）
+async function sendAllPending(interactive, auto) {
+  for (const r of await pendingRecs()) {
+    if (auto && r.sendError) continue;
+    await sendToNotebook(r.id, interactive);
+  }
+  updatePending();
+}
+$("pendingBtn").addEventListener("click", async () => {
+  try { if (!Notebook.isSignedIn()) { await Notebook.signIn(); renderAccount(); } }
+  catch (e) { return alert(e.message); }
+  sendAllPending(false);
+});
 $("pauseBtn").addEventListener("click", togglePause);
 
 // ---------- 自動更新 ----------
@@ -1022,6 +1072,9 @@ async function setupAutoUpdate() {
   const check = () => reg.update().catch(() => {});
   document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
   setInterval(check, 3600e3);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && settings.autoSend && Notebook.isSignedIn() && !state.recorder) sendAllPending(false, true);
+  });
   if (sessionStorage.getItem("justUpdated")) { sessionStorage.removeItem("justUpdated"); toast("新しい版に更新しました"); }
 }
 
@@ -1033,6 +1086,8 @@ async function setupAutoUpdate() {
   await takeShared();
   await autoDelete();
   await render();
+  // ログイン中なら、まだ送っていない記録をそのつど送る
+  if (settings.autoSend && Notebook.isSignedIn()) sendAllPending(false, true);
   // 前回の続き：処理中のまま残っている資料の状態を確かめる
   if (Notebook.isSignedIn()) for (const r of await allRecs()) {
     if ([r.audioSent, ...(r.photos || []).map(p => p.sent)].some(s => s?.state === "PROCESSING")) watchProcessing(r.id);

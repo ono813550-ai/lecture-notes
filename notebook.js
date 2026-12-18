@@ -12,8 +12,8 @@
 
   const auth = { token: null, exp: 0, client: null, waiting: null };
   try {
-    // ページを開き直しても1時間以内ならログインし直さなくてよいように、通行証をこのタブの中だけに覚えておく
-    const saved = JSON.parse(sessionStorage.getItem("nbToken") || "null");
+    // アプリを閉じて開き直しても1時間以内ならログインし直さなくてよいように、通行証を端末に覚えておく（1時間で使えなくなる）
+    const saved = JSON.parse(localStorage.getItem("nbToken") || sessionStorage.getItem("nbToken") || "null");
     if (saved && saved.exp > Date.now()) Object.assign(auth, saved);
   } catch { /* 何もしない */ }
 
@@ -46,7 +46,7 @@
           if (res.error) return reject(new Error("ログインできませんでした：" + res.error));
           auth.token = res.access_token;
           auth.exp = Date.now() + (Number(res.expires_in) || 3600) * 1000;
-          sessionStorage.setItem("nbToken", JSON.stringify({ token: auth.token, exp: auth.exp }));
+          localStorage.setItem("nbToken", JSON.stringify({ token: auth.token, exp: auth.exp }));
           resolve(auth.token);
         },
         error_callback: err => reject(new Error("ログインが中断されました：" + (err?.type || ""))),
@@ -56,7 +56,7 @@
   }
   function signOut() {
     if (auth.token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(auth.token, () => {});
-    auth.token = null; auth.exp = 0; sessionStorage.removeItem("nbToken");
+    auth.token = null; auth.exp = 0; sessionStorage.removeItem("nbToken"); localStorage.removeItem("nbToken");
   }
 
   // API を呼ぶ共通の関数。エラーのときは、わかりやすい日本語にして投げる
