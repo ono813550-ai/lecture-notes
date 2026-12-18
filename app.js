@@ -597,11 +597,13 @@ function audioLength(file) {
     a.src = u;
   });
 }
-async function importAudio(files) {
+// targetId を渡すと、新しい記録は作らず、その授業の記録に「その2」「その3」…として足す
+async function importAudio(files, targetId) {
+  if (targetId) return addAudioTo(targetId, files);
   let last = null, big = 0;
   for (const f of files) {
     const ext = extOfName(f.name);
-    const mime = (f.type && f.type.startsWith("audio/") ? f.type : AUDIO_TYPES[ext]) || (f.type === "video/mp4" ? "audio/mp4" : "");
+    const mime = mimeOfFile(f);
     if (!mime) { alert(`「${f.name}」は音声ファイルではないようです。`); continue; }
     const subject = currentSubject();
     const rec = {
@@ -623,8 +625,46 @@ async function importAudio(files) {
   if (!last.subject) alert("科目が決まっていません。取り込んだ記録を開いて「科目」を選ぶと、ノートブックに送れます。");
   else if (settings.autoSend && Notebook.isConfigured() && Notebook.isSignedIn()) for (const f of [last]) sendToNotebook(f.id, false);
 }
-$("importBtn").addEventListener("click", () => $("audioInput").click());
-$("audioInput").addEventListener("change", e => { const files = [...e.target.files]; e.target.value = ""; if (files.length) importAudio(files); });
+function mimeOfFile(f) {
+  return (f.type && f.type.startsWith("audio/") ? f.type : AUDIO_TYPES[extOfName(f.name)]) || (f.type === "video/mp4" ? "audio/mp4" : "");
+}
+// すでにある授業の記録に、録音ファイルを足す（録音した時刻の順に並べる）
+async function addAudioTo(recId, files) {
+  const list = [];
+  for (const f of [...files].sort((a, b) => (a.lastModified || 0) - (b.lastModified || 0))) {
+    const mime = mimeOfFile(f);
+    if (!mime) { alert(`「${f.name}」は音声ファイルではないようです。`); continue; }
+    list.push({ f, mime, sec: await audioLength(f) });
+  }
+  if (!list.length) return;
+  const rec = await getRec(recId); if (!rec) return;
+  let big = 0;
+  for (const { f, mime, sec } of list) {
+    if (f.size > Notebook.MAX_RELAY) big++;
+    const blob = new Blob([f], { type: mime });
+    // まだ音声が1つもない記録（写真だけの記録など）なら、1本目として入れる
+    if (!rec.audio && !rec.audioSent && !rec.audioDeletedAt) {
+      Object.assign(rec, { audio: blob, mime, size: f.size, imported: f.name, noAudio: false });
+      rec.durationSec = (rec.durationSec || 0) + sec;
+    } else {
+      (rec.more = rec.more || []).push({ id: "s" + Date.now() + Math.floor(Math.random() * 1000), audio: blob, mime, size: f.size, durationSec: sec, sent: null, imported: f.name });
+      rec.durationSec = (rec.durationSec || 0) + sec;
+    }
+  }
+  await putRec(rec);
+  state.openId = recId;
+  await render();
+  toast(`${list.length}件の録音をこの授業に追加しました`);
+  if (big) alert(`${big}件のファイルが大きいため（35MBより大きい）、ノートブックに送れません。録音アプリの音質を「標準」や「低」にして録ると送れるようになります。`);
+  if (rec.subject && settings.autoSend && Notebook.isConfigured() && Notebook.isSignedIn()) sendToNotebook(recId, false);
+}
+let audioTarget = null;
+$("importBtn").addEventListener("click", () => { audioTarget = null; $("audioInput").click(); });
+$("audioInput").addEventListener("change", e => {
+  const files = [...e.target.files]; e.target.value = "";
+  const target = audioTarget; audioTarget = null;
+  if (files.length) importAudio(files, target);
+});
 // 録音アプリの「共有」から届いたファイルを取り込む
 async function takeShared() {
   if (!new URLSearchParams(location.search).has("shared") || !window.caches) return;
@@ -643,8 +683,13 @@ async function takeShared() {
 // 取り込んだ録音は、ノートブックで読み込みが終わったら（ACTIVE）この端末のコピーを消す。元のファイルは録音アプリに残っている
 async function dropImportedCopy(rec) {
   let changed = false;
-  if (rec.imported && rec.audio && rec.audioSent?.state === "ACTIVE" && !rec.keep) {
+  if (rec.keep) return false;
+  if (rec.imported && rec.audio && rec.audioSent?.state === "ACTIVE") {
     rec.audio = null; rec.audioDeletedAt = Date.now(); changed = true;
+  }
+  // あとから足した録音ファイルも同じように消す
+  for (const m of rec.more || []) {
+    if (m.imported && m.audio && m.sent?.state === "ACTIVE") { m.audio = null; changed = true; }
   }
   return changed;
 }
@@ -681,7 +726,7 @@ async function sendToNotebook(recId, interactive) {
     // 続きの録音（その2、その3…）
     for (const m of (rec.more || []).filter(m => m.audio && !m.sent)) {
       const no = rec.more.findIndex(x => x.id === m.id) + 2;
-      const src = await Notebook.upload(nbName, m.audio, m.mime.split(";")[0], `${displayBase(rec)} 録音その${no}.${extOf(m.mime)}`);
+      const src = await Notebook.upload(nbName, m.audio, m.mime.split(";")[0], `${displayBase(rec)} 録音その${no}.${(m.imported && extOfName(m.imported)) || extOf(m.mime)}`);
       rec = await getRec(recId); const t = rec.more.find(x => x.id === m.id);
       t.sent = { name: src.name, state: src.state || "PROCESSING", at: Date.now() }; await putRec(rec); sentCount++;
     }
@@ -798,9 +843,13 @@ function detailHtml(rec) {
     <audio controls preload="metadata"></audio>
     <div class="item-meta">録音：${stateLabel(rec.audioSent)}${rec.audioSent?.error ? "（" + esc(rec.audioSent.error) + "）" : ""}</div>`
     : rec.noAudio ? "" : `<p class="hint">音声は${rec.audioDeletedAt ? ymd(rec.audioDeletedAt) + "に" : ""}この端末から削除済みです${rec.audioSent ? "（ノートブックには送ってあります）" : ""}${rec.imported ? "。元のファイル（" + esc(rec.imported) + "）は録音アプリに残っています" : ""}。</p>`;
-  const morePart = (rec.more || []).map((m, i) => m.audio ? `
-    <div class="item-meta" style="margin-top:8px">続きの録音（その${i + 2}・${hms(m.durationSec)}）：${stateLabel(m.sent)}${m.sent?.error ? "（" + esc(m.sent.error) + "）" : ""}</div>
-    <audio controls preload="metadata" data-seg="${m.id}"></audio>` : "").join("");
+  const morePart = (rec.more || []).map((m, i) => {
+    const title = `${m.imported ? "追加した録音" : "続きの録音"}（その${i + 2}${m.imported ? "・" + esc(m.imported) : ""}・${hms(m.durationSec)}）`;
+    return m.audio ? `
+    <div class="item-meta" style="margin-top:8px">${title}：${stateLabel(m.sent)}${m.sent?.error ? "（" + esc(m.sent.error) + "）" : ""}</div>
+    <audio controls preload="metadata" data-seg="${m.id}"></audio>`
+      : `<div class="item-meta" style="margin-top:8px">${title}：この端末から消しました${m.sent ? "（ノートブックには送ってあります）" : ""}</div>`;
+  }).join("");
   const photoPart = `<div class="photos">${photos.map((p, i) => p.blob
       ? `<figure><img data-photo="${p.id}" alt="写真${i + 1}"><figcaption>${stateLabel(p.sent)}<button class="mini" data-act="delPhoto" data-photo="${p.id}" title="この写真を削除">✕</button></figcaption></figure>`
       : `<figure class="gone"><div>削除済み</div><figcaption>${p.sent ? "送信済み" : ""}</figcaption></figure>`).join("")}
@@ -813,7 +862,7 @@ function detailHtml(rec) {
     </div>
     ${audioPart}
     ${morePart}
-    <div class="btns"><button data-act="resume">⏺ この授業の続きを録音</button></div>
+    <div class="btns"><button data-act="resume">⏺ この授業の続きを録音</button><button data-act="addAudio">🎵 録音ファイルを追加</button></div>
     ${photoPart}
     <div class="btns">
       <button class="primary" data-act="send" ${busy || !sum.unsent ? "disabled" : ""}>${busy ? "送信中…" : sum.unsent ? `📤 ノートブックに送る（${sum.unsent}件）` : "📤 送信済み"}</button>
@@ -852,6 +901,9 @@ $("list").addEventListener("click", async e => {
   const id = el.closest(".item").dataset.id;
   const act = el.dataset.act;
   if (act === "toggle") { state.openId = state.openId === id ? null : id; return render(); }
+  // ファイルを選ぶ画面は、押した直後に開く（待ってから開くと、ブラウザに止められることがある）
+  if (act === "addPhoto") { photoTarget = id; return $("photoInput").click(); }
+  if (act === "addAudio") { audioTarget = id; return $("audioInput").click(); }
   const rec = await getRec(id);
   if (act === "send") sendToNotebook(id, true);
   if (act === "resume") {
@@ -859,7 +911,6 @@ $("list").addEventListener("click", async e => {
     window.scrollTo({ top: 0, behavior: "smooth" }); startRecording(id);
   }
   if (act === "openNb") window.open(Notebook.openUrl(rec.notebook || Notebook.notebookNameOf(rec.subject)), "_blank");
-  if (act === "addPhoto") { photoTarget = id; $("photoInput").click(); }
   if (act === "delPhoto") {
     if (!confirm("この写真をこの端末から削除します（ノートブックに送ったものは消えません）。よろしいですか？")) return;
     rec.photos = rec.photos.filter(p => p.id !== el.dataset.photo); await putRec(rec); render();
